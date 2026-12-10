@@ -94,7 +94,7 @@ Read the project in step-02-tool-design/ and summarize how the tools are defined
 **3. Build the notes toolset.**
 
 ```text
-Replace the demo tools with a notes toolset: list_notes, get_note, create_note and delete_note. Store the notes in a Workers KV namespace bound as NOTES, not in the Worker's memory, and explain why memory would fail once the server is online. Give me the Wrangler command to create the namespace and add the binding to the wrangler config. Use precise input schemas (required fields, string limits, enums where it makes sense) and descriptions that tell the model when to use each tool.
+Replace the demo tools with a notes toolset: list_notes, get_note, create_note and delete_note. Store the notes in a Workers KV namespace bound as NOTES, not in the Worker's memory, and explain why memory would fail once the server is online. Give me the cf command to create the namespace (cf kv namespaces create) and add the binding to cloudflare.config.ts. Use precise input schemas (required fields, string limits, enums where it makes sense) and descriptions that tell the model when to use each tool.
 ```
 
 **4. Add structured output and annotations.**
@@ -128,7 +128,7 @@ Deploy, then give me five realistic prompts to try in Claude and ChatGPT that ch
 
 ## Practice questions
 
-> 📝 **Practice in the CCDV-F 1.1 style.** Ten scenario questions, written like the exam's: each has four options and one right answer. Answer them on your own, without AI and without your code open, in about two minutes each. Write your answers on one line in this step's `NOTES.md` (for example `Practice: 1 B, 2 D, 3 A, …`) before you open the answers, then mark them. They were written for this bootcamp, so they are not the exam's own questions, and they aren't graded: they add nothing to this step's submission checklist. If you miss one, read the book section its answer names. [Step 22](../step-22-know-the-exam/) brings your scores together by exam domain.
+> 📝 **Practice in the CCDV-F 1.1 style.** Fifteen scenario questions, written like the exam's: each has four options and one right answer. Answer them on your own, without AI and without your code open, in about two minutes each. Write your answers on one line in this step's `NOTES.md` (for example `Practice: 1 B, 2 D, 3 A, …`) before you open the answers, then mark them. They were written for this bootcamp, so they are not the exam's own questions, and they aren't graded: they add nothing to this step's submission checklist. If you miss one, read the book section its answer names. [Step 22](../step-22-know-the-exam/) brings your scores together by exam domain.
 
 **1.** A notes server has a `delete_note` tool. Claude shows no confirmation before calling it, and a user deletes the wrong note. The tool works as written. Which change helps the host protect users from this mistake? *Choose one.*
 
@@ -155,7 +155,7 @@ Deploy, then give me five realistic prompts to try in Claude and ChatGPT that ch
 
 - **A.** The Map is too small to hold all the notes, so the runtime drops the oldest entries when it fills
 - **B.** Production Workers encrypt module memory, so the tool can no longer read the notes it stored there
-- **C.** Wrangler only bundles constant data into the deployed Worker, so the Map is replaced on every deploy
+- **C.** `cf` only bundles constant data into the deployed Worker, so the Map is replaced on every deploy
 - **D.** Many copies of the Worker answer calls, so a note kept in one copy's memory is missing in another
 
 **5.** A `get_note` tool returns `{"error":"ERR_404"}` as ordinary text when a note doesn't exist. The model then tells users the server is down. What should the tool return? *Choose one.*
@@ -200,10 +200,45 @@ Deploy, then give me five realistic prompts to try in Claude and ChatGPT that ch
 - **C.** Asking Claude to review its own diff after the change is made, and to revert anything it decides was not really needed
 - **D.** Saying exactly what should change and what must not, with a test for the expected behaviour, and reviewing a plan
 
+**11.** In claude.ai, a connector's tools are loaded on demand: the client searches them for words from the user's request. Users ask "show my sales dashboard", but the tool `render_view` is rarely picked. What is the best fix? *Choose one.*
+
+- **A.** Rename it in the users' words, such as `show_sales_dashboard`, opening its description the same way
+- **B.** Tell users to start each chat with an instruction that `render_view` is the tool that shows their dashboard
+- **C.** Remove some of the server's other tools, so the client has fewer names to search when it loads the tools
+- **D.** Add `readOnlyHint: true` to `render_view`, so the client ranks it above the tools that change data
+
+**12.** `list_notes` takes `sort` as free text. The model sends values like "newest first", "recent" and "date-desc", and some calls fail deep in the handler. What should the input schema do? *Choose one.*
+
+- **A.** Keep it as free text and map common phrases to a sort order in the handler, to accept more of the model's wording
+- **B.** Remove `sort` and return notes in a fixed order, so there is no argument left for the model to get wrong
+- **C.** Make `sort` an enum of the allowed values with a sensible default, so a wrong value is refused before the handler runs
+- **D.** List the allowed values only in the tool's description, to keep the schema flexible for values added later
+
+**13.** A server has `get_note_title`, `get_note_body` and `get_note_tags`. To answer one question, the model calls all three, one after another. What should change? *Choose one.*
+
+- **A.** Keep all three, and add a line to each description naming the other two tools the model usually calls next
+- **B.** Split them further into one tool per field of the note, so each call returns the smallest result it can
+- **C.** Add a `fields` argument that accepts a free SQL-like expression, so the model picks exactly what comes back
+- **D.** Combine them into one `get_note` tool that returns the title, body and tags in one result
+
+**14.** `get_exchange_rate` reads today's rate from an outside currency API and changes nothing. Which annotations describe it best? *Choose one.*
+
+- **A.** `readOnlyHint: true` with `openWorldHint: false`: it changes nothing anywhere, inside the server or outside it
+- **B.** `readOnlyHint: false` with `idempotentHint: false`: the rate it returns changes over the course of the day
+- **C.** `readOnlyHint: true` and `openWorldHint: true`, as it changes nothing but reaches an outside API
+- **D.** `destructiveHint: true`: a wrong rate from the outside API could lead the user to a costly decision
+
+**15.** A team writes a TypeScript interface for a tool's input, a separate JSON Schema for the tool listing, and hand-written `if` checks in the handler. After a change, the three disagree. What does this bootcamp do instead? *Choose one.*
+
+- **A.** Keep the interface and the JSON Schema, and drop the handler's checks, as clients validate the input first
+- **B.** Write one Zod 4 schema and get the TypeScript type, the run-time check and the listed JSON Schema from that schema
+- **C.** Generate the Zod schema from the TypeScript interface at build time, so the interface is the one source
+- **D.** Keep all three copies, and add a unit test that compares the interface with the JSON Schema on each build
+
 ### Answers
 
 <details>
-<summary>Open the answers only after you have answered all ten</summary>
+<summary>Open the answers only after you have answered all fifteen</summary>
 
 **1. B.** Annotations tell the host about side effects, and hosts use them for confirmation prompts. (A) relies on a word match that hosts don't use, (C) is a request the model may ignore, and (D) shows the damage only after it's done. *Domain 8, Tools and MCP (8.1 Tool Design and Response Shaping). Read:* [17.2 How does the model pick the right tool?](https://agentfactory.panaversity.org/building-ai-workers/connectors-and-mcp/a-tool-is-its-description/)
 
@@ -224,6 +259,16 @@ Deploy, then give me five realistic prompts to try in Claude and ChatGPT that ch
 **9. C.** KV trades consistency for fast reads, which suits notes. (A) and (B) invent causes, and (D) is wrong, because the value does arrive everywhere, just not instantly. *Domain 1, Agents and Workflows (1.1 Architecture and Runtime Selection). Read:* [17.4 What if a different copy answers the next call?](https://agentfactory.panaversity.org/building-ai-workers/connectors-and-mcp/stateless-servers/)
 
 **10. D.** A specific brief with a check and a plan to review keeps the change small and verifiable. (A) still leaves the goal vague, (B) removes the plan you'd review, and (C) lets the author judge its own change after it is made. *Domain 3, Claude Code (3.1 Claude Code Operation). Read:* [12.3 Permissions, and plan before you act](https://agentfactory.panaversity.org/building-ai-workers/agentic-coding/permissions-and-plan/)
+
+**11. A.** When a client finds tools by searching for the user's words, the name and the opening of the description are the search keys. (B) puts the burden on every user in every chat, and still leaves the search with nothing to match, (C) cuts features without fixing the cause, since the search still won't match `render_view`, and (D) uses a side-effect hint for ranking, which is not what annotations do. *Domain 8, Tools and MCP (8.1 Tool Design and Response Shaping). Read:* [17.2 How does the model pick the right tool?](https://agentfactory.panaversity.org/building-ai-workers/connectors-and-mcp/a-tool-is-its-description/)
+
+**12. C.** A tight schema turns a vague argument into a short list the model can see, and a bad value fails early with a clear message. (A) keeps guessing in the handler, where every new phrase is another bug, (B) throws away a feature users need instead of describing it properly, and (D) states a rule nothing enforces, so a wrong value still reaches the handler. *Domain 6, Prompt and Context Engineering (6.3 Structured Output and Defensive Parsing). Read:* [14.5 What a schema holds, and what it lets through](https://agentfactory.panaversity.org/building-ai-workers/structuring-programs/schema-rules/)
+
+**13. D.** These are one job split three ways; one tool with a structured result saves calls and context. (A) keeps three round trips and asks the descriptions to make up for the design; (B) makes the problem worse, with even more calls for one answer; and (C) opens a hole: a free expression from the model is close to letting it write queries. *Domain 8, Tools and MCP (8.1 Tool Design and Response Shaping). Read:* [17.2 How does the model pick the right tool?](https://agentfactory.panaversity.org/building-ai-workers/connectors-and-mcp/a-tool-is-its-description/)
+
+**14. C.** `openWorldHint` says the tool talks to things outside the server's own world, which is separate from whether it writes. (A) reads "open world" as "writes data", but it means the tool reaches outside services; (B) confuses a changing answer with a side effect; reading a changing value is still read-only; and (D) describes what a person might do with the answer, not what the tool itself changes. *Domain 8, Tools and MCP (8.1 Tool Design and Response Shaping). Read:* [17.2 How does the model pick the right tool?](https://agentfactory.panaversity.org/building-ai-workers/connectors-and-mcp/a-tool-is-its-description/)
+
+**15. B.** One schema gives the type, the run-time check and the JSON Schema, so they can't drift apart. (A) trusts every client to validate, which the server can't rely on; (C) starts from a type that disappears at run time; the bootcamp gets the type from the schema; and (D) catches the drift after it happens and still leaves three things to maintain. *Domain 6, Prompt and Context Engineering (6.3 Structured Output and Defensive Parsing). Read:* [14.4 Data models and schemas](https://agentfactory.panaversity.org/building-ai-workers/structuring-programs/data-models-and-schemas/)
 
 </details>
 
