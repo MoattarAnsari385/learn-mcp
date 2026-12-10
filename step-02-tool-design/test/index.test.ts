@@ -7,6 +7,7 @@ interface JsonRpcResponse {
   id: number | string | null;
   result?: {
     content?: Array<{ type: string; text?: string }>;
+    structuredContent?: Record<string, unknown>;
     isError?: boolean;
   };
   error?: {
@@ -46,54 +47,91 @@ async function parseMcpResponse(response: Response): Promise<JsonRpcResponse> {
   return (await response.json()) as JsonRpcResponse;
 }
 
-describe("learn-mcp-step-02 stateless MCP server", () => {
-  it("handles 20 concurrent greet calls without mixing request state", async () => {
-    const names = Array.from(
-      { length: 20 },
-      (_, index) => `Learner-${String(index + 1).padStart(2, "0")}`,
-    );
+async function callTool(
+  id: number,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<JsonRpcResponse> {
+  const response = await SELF.fetch("https://example.com/mcp", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name,
+        arguments: args,
+      },
+    }),
+  });
 
-    const responses = await Promise.all(
-      names.map((name, index) =>
-        SELF.fetch("https://example.com/mcp", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream",
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: index + 1,
-            method: "tools/call",
-            params: {
-              name: "greet",
-              arguments: { name },
-            },
-          }),
-        }),
-      ),
-    );
+  expect(response.status).toBe(200);
+  return parseMcpResponse(response);
+}
 
-    const payloads = await Promise.all(
-      responses.map(async (response) => {
-        expect(response.status).toBe(200);
-        return parseMcpResponse(response);
-      }),
-    );
-
-    payloads.forEach((payload, index) => {
-      const expectedName = names[index];
-      expect(payload.id).toBe(index + 1);
-      expect(payload.error).toBeUndefined();
-
-      const text = payload.result?.content?.[0]?.text ?? "";
-      expect(text).toContain(expectedName);
-
-      for (const otherName of names) {
-        if (otherName !== expectedName) {
-          expect(text).not.toContain(otherName);
-        }
-      }
+describe("learn-mcp-step-02 notes MCP server", () => {
+  it("creates, lists, gets, and deletes notes in Workers KV with structured output", async () => {
+    const createRes = await callTool(1, "create_note", {
+      title: "Follow up with Acme",
+      body: "Send Q1 restock quote by Friday.",
+      category: "followup",
     });
+
+    expect(createRes.error).toBeUndefined();
+    expect(createRes.result?.isError).not.toBe(true);
+
+    const createdNote = createRes.result?.structuredContent?.note as {
+      id: string;
+      title: string;
+      body: string;
+      category: string;
+    };
+    expect(createdNote.id).toMatch(/^note_[a-z0-9]+$/);
+    expect(createdNote.title).toBe("Follow up with Acme");
+    expect(createdNote.category).toBe("followup");
+    expect(createRes.result?.content?.[0]?.text).toContain(createdNote.id);
+
+    const listRes = await callTool(2, "list_notes", {
+      category: "followup",
+      limit: 10,
+    });
+    expect(listRes.error).toBeUndefined();
+    const listed = listRes.result?.structuredContent as {
+      notes: Array<{ id: string; title: string; category: string }>;
+      totalReturned: number;
+    };
+    expect(listed.totalReturned).toBeGreaterThanOrEqual(1);
+    expect(listed.notes.some((n) => n.id === createdNote.id)).toBe(true);
+
+    const getRes = await callTool(3, "get_note", { id: createdNote.id });
+    expect(getRes.error).toBeUndefined();
+    const fetchedNote = getRes.result?.structuredContent?.note as {
+      id: string;
+      body: string;
+    };
+    expect(fetchedNote.id).toBe(createdNote.id);
+    expect(fetchedNote.body).toBe("Send Q1 restock quote by Friday.");
+
+    const deleteRes = await callTool(4, "delete_note", { id: createdNote.id });
+    expect(deleteRes.error).toBeUndefined();
+    expect(deleteRes.result?.structuredContent).toEqual({
+      deletedId: createdNote.id,
+      deleted: true,
+    });
+
+    const missingGetRes = await callTool(5, "get_note", { id: createdNote.id });
+    expect(missingGetRes.result?.isError).toBe(true);
+    expect(missingGetRes.result?.content?.[0]?.text).toContain("list_notes");
+  });
+
+  it("returns a recoverable error when deleting a non-existent note", async () => {
+    const deleteRes = await callTool(6, "delete_note", { id: "note_doesnotexist" });
+    expect(deleteRes.error).toBeUndefined();
+    expect(deleteRes.result?.isError).toBe(true);
+    expect(deleteRes.result?.content?.[0]?.text).toContain("list_notes");
   });
 });

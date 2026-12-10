@@ -1,4 +1,4 @@
-import { defineConfig } from "cf/config";
+import { bindings, defineConfig } from "cf/config";
 
 export default defineConfig({
 	worker: {
@@ -7,6 +7,11 @@ export default defineConfig({
 		entrypoint: "src/index.ts",
 		observability: {
 			enabled: true,
+		},
+		env: {
+			NOTES: bindings.kv({
+				id: "52cc8f9682004412acc9bdfeb1f25b2b",
+			}),
 		},
 	},
 });

@@ -1,6 +1,50 @@
+import { env } from "cloudflare:workers";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
+
+const NOTE_KEY_PREFIX = "note:";
+
+const NoteCategorySchema = z.enum(["general", "customer", "followup"]);
+
+const NoteIdSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^note_[a-z0-9-]+$/,
+    "Note ID must start with 'note_' followed by lowercase letters, digits, or hyphens.",
+  )
+  .min(6)
+  .max(64);
+
+const NoteSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  body: z.string(),
+  category: NoteCategorySchema,
+  createdAt: z.string(),
+});
+
+const NoteSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  category: NoteCategorySchema,
+  createdAt: z.string(),
+});
+
+type Note = z.infer<typeof NoteSchema>;
+type NoteSummary = z.infer<typeof NoteSummarySchema>;
+
+function noteKvKey(id: string): string {
+  return `${NOTE_KEY_PREFIX}${id}`;
+}
+
+function errorResult(message: string) {
+  return {
+    isError: true as const,
+    content: [{ type: "text" as const, text: message }],
+  };
+}
 
 /**
  * Builds a fresh McpServer instance for a single request.
@@ -13,82 +57,265 @@ function createServer(): McpServer {
   });
 
   server.registerTool(
-    "greet",
+    "list_notes",
     {
+      title: "List Notes",
       description:
-        "Return a friendly greeting for the given person's name. Use this when the user asks to greet someone or test the connection.",
-      inputSchema: {
-        name: z
-          .string()
-          .trim()
-          .min(1, "Name must not be empty")
-          .describe("The name of the person to greet."),
-      },
+        "List saved note summaries (id, title, category, createdAt) from Stockroom's notes store, optionally filtered by category and capped by limit. Returns summaries only; use get_note with an ID to read a note's full body.",
+      inputSchema: z.object({
+        category: NoteCategorySchema.optional().describe(
+          "Optional category filter ('general', 'customer', or 'followup'). Omit to include all categories.",
+        ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(20)
+          .describe("Maximum number of note summaries to return (1–50, default 20)."),
+      }),
+      outputSchema: z.object({
+        notes: z.array(NoteSummarySchema),
+        totalReturned: z.number().int().nonnegative(),
+        truncated: z.boolean(),
+      }),
       annotations: {
+        title: "List Notes",
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
     },
-    async ({ name }) => ({
-      content: [
-        {
-          type: "text",
-          text: `Hello, ${name}! Welcome to Stockroom's MCP server.`,
-        },
-      ],
-    }),
+    async ({ category, limit }) => {
+      try {
+        const listed = await env.NOTES.list({ prefix: NOTE_KEY_PREFIX });
+        const summaries: NoteSummary[] = [];
+        let truncated = listed.list_complete === false;
+
+        for (const key of listed.keys) {
+          const raw = await env.NOTES.get(key.name);
+          if (!raw) continue;
+
+          const parsed = NoteSchema.safeParse(JSON.parse(raw));
+          if (!parsed.success) continue;
+
+          const note = parsed.data;
+          if (category && note.category !== category) continue;
+
+          if (summaries.length >= limit) {
+            truncated = true;
+            break;
+          }
+
+          summaries.push({
+            id: note.id,
+            title: note.title,
+            category: note.category,
+            createdAt: note.createdAt,
+          });
+        }
+
+        const structured = {
+          notes: summaries,
+          totalReturned: summaries.length,
+          truncated,
+        };
+
+        const summaryText =
+          summaries.length === 0
+            ? category
+              ? `No notes found in category "${category}". Use create_note to add one.`
+              : "No notes found. Use create_note to add one."
+            : `Found ${summaries.length} note(s)${category ? ` in "${category}"` : ""}${truncated ? " (truncated)" : ""}: ${summaries.map((n) => `${n.id} (${n.title})`).join(", ")}.`;
+
+        return {
+          content: [{ type: "text", text: summaryText }],
+          structuredContent: structured,
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown KV error";
+        return errorResult(
+          `Failed to list notes (${detail}). Retry list_notes or check the NOTES KV binding.`,
+        );
+      }
+    },
   );
 
   server.registerTool(
-    "get_time",
+    "get_note",
     {
+      title: "Get Note",
       description:
-        "Get the current date and time, optionally formatted for a specific IANA timezone (such as 'Asia/Karachi' or 'America/New_York'). Defaults to UTC if no timezone is provided.",
-      inputSchema: {
-        timezone: z
+        "Fetch the full details and body of a single note by its ID. If you do not have the note ID, call list_notes first.",
+      inputSchema: z.object({
+        id: NoteIdSchema.describe(
+          "The note ID returned by list_notes or create_note (for example 'note_1a2b3c').",
+        ),
+      }),
+      outputSchema: z.object({
+        note: NoteSchema,
+      }),
+      annotations: {
+        title: "Get Note",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ id }) => {
+      try {
+        const raw = await env.NOTES.get(noteKvKey(id));
+        if (!raw) {
+          return errorResult(
+            `Note "${id}" was not found. Call list_notes to see available note IDs.`,
+          );
+        }
+
+        const parsed = NoteSchema.safeParse(JSON.parse(raw));
+        if (!parsed.success) {
+          return errorResult(
+            `Note "${id}" is corrupted and could not be parsed. Delete it with delete_note or recreate it with create_note.`,
+          );
+        }
+
+        const note = parsed.data;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[${note.category}] ${note.title} (${note.id}): ${note.body}`,
+            },
+          ],
+          structuredContent: { note },
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown error";
+        return errorResult(
+          `Failed to read note "${id}" (${detail}). Call list_notes to verify the note ID.`,
+        );
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_note",
+    {
+      title: "Create Note",
+      description:
+        "Create and persist a new note in Stockroom's notes store with a title, body, and category. Returns the saved note including its generated ID for follow-up get_note or delete_note calls.",
+      inputSchema: z.object({
+        title: z
           .string()
           .trim()
-          .min(1)
-          .optional()
-          .describe(
-            "Optional IANA timezone identifier (e.g. 'UTC', 'Asia/Karachi', 'America/New_York').",
-          ),
-      },
+          .min(1, "Title cannot be empty.")
+          .max(120, "Title must be 120 characters or fewer.")
+          .describe("Short summary title for the note (1–120 characters)."),
+        body: z
+          .string()
+          .trim()
+          .min(1, "Body cannot be empty.")
+          .max(4000, "Body must be 4000 characters or fewer.")
+          .describe("Full note content (1–4000 characters)."),
+        category: NoteCategorySchema.default("general").describe(
+          "Note category: 'general', 'customer', or 'followup'. Defaults to 'general'.",
+        ),
+      }),
+      outputSchema: z.object({
+        note: NoteSchema,
+      }),
       annotations: {
-        readOnlyHint: true,
+        title: "Create Note",
+        readOnlyHint: false,
+        destructiveHint: false,
         idempotentHint: false,
         openWorldHint: false,
       },
     },
-    async ({ timezone }) => {
-      const targetTimezone = timezone ?? "UTC";
-
+    async ({ title, body, category }) => {
       try {
-        const formatted = new Intl.DateTimeFormat("en-US", {
-          dateStyle: "full",
-          timeStyle: "long",
-          timeZone: targetTimezone,
-        }).format(new Date());
+        const id = `note_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        const note: Note = {
+          id,
+          title,
+          body,
+          category,
+          createdAt: new Date().toISOString(),
+        };
+
+        await env.NOTES.put(noteKvKey(id), JSON.stringify(note));
 
         return {
           content: [
             {
               type: "text",
-              text: `Current time in ${targetTimezone}: ${formatted}`,
+              text: `Created note ${note.id} ("${note.title}") in category "${note.category}".`,
             },
           ],
+          structuredContent: { note },
         };
-      } catch {
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown KV error";
+        return errorResult(
+          `Failed to create note "${title}" (${detail}). Check input length limits and retry.`,
+        );
+      }
+    },
+  );
+
+  server.registerTool(
+    "delete_note",
+    {
+      title: "Delete Note",
+      description:
+        "Permanently delete a note by its ID from Stockroom's notes store. Call list_notes or get_note first if you are unsure which note ID to delete.",
+      inputSchema: z.object({
+        id: NoteIdSchema.describe(
+          "The ID of the note to permanently delete (for example 'note_1a2b3c').",
+        ),
+      }),
+      outputSchema: z.object({
+        deletedId: z.string(),
+        deleted: z.boolean(),
+      }),
+      annotations: {
+        title: "Delete Note",
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ id }) => {
+      try {
+        const key = noteKvKey(id);
+        const existing = await env.NOTES.get(key);
+        if (!existing) {
+          return errorResult(
+            `Cannot delete note "${id}" because it does not exist. Call list_notes to see existing note IDs.`,
+          );
+        }
+
+        await env.NOTES.delete(key);
+
         return {
-          isError: true,
           content: [
             {
               type: "text",
-              text: `Invalid IANA timezone: "${targetTimezone}". Try a valid identifier such as "UTC", "Asia/Karachi", or "America/New_York".`,
+              text: `Deleted note "${id}".`,
             },
           ],
+          structuredContent: {
+            deletedId: id,
+            deleted: true,
+          },
         };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown KV error";
+        return errorResult(
+          `Failed to delete note "${id}" (${detail}). Call list_notes to check if it still exists.`,
+        );
       }
     },
   );
