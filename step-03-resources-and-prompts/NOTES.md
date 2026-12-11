@@ -1,4 +1,4 @@
-Live MCP URL: (add after deploy)
+Live MCP URL: https://learn-mcp-step-03.moattar-mcp.workers.dev/mcp
 
 # Step 03 Notes: Resources and Prompts
 
@@ -25,8 +25,18 @@ MCP prompts are still part of the specification, but few production servers rely
 
 `create_note` and `delete_note` call `handler.notify.resourcesChanged()`. That publishes `notifications/resources/list_changed` to the in-process `ServerEventBus` inside `createMcpHandler`. Only clients holding an open `subscriptions/listen` stream on that **same handler instance** receive the notification—clients that never opened `subscriptions/listen`, or requests routed to a different Worker isolate, do not see it. That is expected for a stateless Worker in this step.
 
+## Screenshots
+
+- `claude.png`: Shows Claude using the `learn-mcp-step-03` integration to list the saved customer note (`Test Co`, `note_792a97c84066`) and running `summarize_notes` with a PDF attached.
+- `chatgpt.png`: Shows ChatGPT listing the saved customer note (`Test Co`) and running `summarize_notes` with `KSOR.pdf` attached.
+
+## How clients show resources and prompts
+
+- **Claude (claude.ai / Claude Desktop):** In `claude.png`, Claude loads the `learn-mcp-step-03` integration tools (`list_notes` / `get_note`) to answer note questions and lets you trigger `summarize_notes` in chat.
+- **ChatGPT:** In `chatgpt.png`, ChatGPT calls the notes tools to display saved notes and shows `summarize_notes` as a chat message; `note://{id}` resource listing and reading were verified with `npm test` and the MCP Inspector.
+
 ## Reflection
 
-- What I learned: (write here)
-- What was hard and how I got past it: (write here)
-- What I will learn next on my own: (write here)
+- **What I learned:** I learned that the model chooses tools, the app or user attaches resources, and the user picks prompts; reading a resource must change nothing, and the list-changed notification only reaches clients with an open `subscriptions/listen` stream.
+- **What was hard and how I got past it:** The new `cf dev` server runs on port `5173` instead of `8787`, and on Windows `curl.exe` needed the JSON body in a file; I solved it by reading the dev server output.
+- **What I will learn next on my own:** I will learn sign-in (auth) and how to connect the server to a real database.
