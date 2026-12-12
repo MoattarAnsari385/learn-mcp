@@ -17,10 +17,17 @@ export interface AuthEnv {
 export function createAuth(env?: Partial<AuthEnv>, requestOrigin?: string) {
   const baseURL = env?.BETTER_AUTH_URL ?? requestOrigin ?? "http://localhost:8787";
   const db = env?.DB;
+  const isCliStub = db === cliD1Stub;
+  const secret = env?.BETTER_AUTH_SECRET;
+
+  if (!isCliStub && !secret) {
+    throw new Error("BETTER_AUTH_SECRET is required.");
+  }
 
   return betterAuth({
     baseURL,
-    secret: env?.BETTER_AUTH_SECRET ?? "development-fallback-secret-change-me",
+    trustedOrigins: [baseURL],
+    secret: secret ?? "cli-schema-generation-placeholder-secret",
     database: db,
     emailAndPassword: {
       enabled: true,
@@ -76,8 +83,8 @@ export function createAuth(env?: Partial<AuthEnv>, requestOrigin?: string) {
         loginPage: "/login",
         consentPage: "/consent",
         resource: `${baseURL}/mcp`,
-        allowDynamicClientRegistration: true,
-        allowUnauthenticatedClientRegistration: true,
+        allowDynamicClientRegistration: false,
+        allowUnauthenticatedClientRegistration: false,
         scopes: ["openid", "profile", "email", "offline_access"],
         customAccessTokenClaims: async ({ user }) => {
           if (!db || !user?.id) return {};

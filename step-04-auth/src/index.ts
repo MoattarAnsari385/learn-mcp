@@ -569,6 +569,29 @@ function createServer(): McpServer {
 // Create the stateless Streamable HTTP handler once at module scope.
 const handler = createMcpHandler(createServer);
 
+const MCP_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+  "Access-Control-Max-Age": "86400",
+};
+
+function withMcpCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(MCP_CORS_HEADERS)) {
+    if (!headers.has(key)) {
+      headers.set(key, value);
+    }
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(
     request: Request,
@@ -585,20 +608,25 @@ export default {
       return consentPageHtml(url.search);
     }
 
-    const auth = createAuth(workerEnv, url.origin);
+    if (url.pathname === "/mcp" && request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
+    }
+
+    const canonicalOrigin = workerEnv.BETTER_AUTH_URL ?? url.origin;
+    const auth = createAuth(workerEnv, canonicalOrigin);
 
     if (
       url.pathname === "/.well-known/oauth-authorization-server" ||
       url.pathname === "/.well-known/oauth-authorization-server/api/auth"
     ) {
-      return oauthProviderAuthServerMetadata(auth)(request);
+      return withMcpCors(await oauthProviderAuthServerMetadata(auth)(request));
     }
 
     if (
       url.pathname.startsWith("/api/auth") ||
       url.pathname.startsWith("/.well-known/")
     ) {
-      return auth.handler(request);
+      return withMcpCors(await auth.handler(request));
     }
 
     if (url.pathname === "/mcp") {
@@ -646,11 +674,11 @@ export default {
           );
         },
         {
-          resource: `${url.origin}/mcp`,
+          resource: `${canonicalOrigin}/mcp`,
         },
       );
 
-      return protectedHandler(request);
+      return withMcpCors(await protectedHandler(request));
     }
 
     return new Response("Not found", { status: 404 });

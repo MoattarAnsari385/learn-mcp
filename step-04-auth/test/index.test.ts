@@ -1,8 +1,9 @@
 /// <reference types="@cloudflare/vitest-plugin/types" />
 /// <reference types="vite/client" />
 import { env, SELF } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import migrationSql from "../migrations/0001_better_auth.sql?raw";
+import { fetchClientMetadataResource } from "../src/cimd-fetch";
 
 interface JsonRpcResponse {
   jsonrpc: "2.0";
@@ -30,15 +31,62 @@ function base64Url(bytes: ArrayBuffer): string {
   return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
+async function ensureTestOAuthClient(clientId: string): Promise<void> {
+  const existing = await env.DB.prepare(
+    "SELECT id FROM oauthClient WHERE clientId = ? LIMIT 1",
+  )
+    .bind(clientId)
+    .first<{ id: string }>();
+  if (existing) return;
+
+  // Trigger resource seeding, then insert the pre-registered client + resource link.
+  const seedRes = await SELF.fetch(
+    "https://example.com/.well-known/oauth-protected-resource/mcp",
+  );
+  await seedRes.text();
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO oauthClient (
+      id, clientId, name, disabled, scopes, redirectUris, grantTypes, responseTypes,
+      tokenEndpointAuthMethod, requirePKCE, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      crypto.randomUUID(),
+      clientId,
+      "Test MCP Client",
+      0,
+      JSON.stringify(["openid", "profile", "email", "offline_access"]),
+      JSON.stringify(["https://client.example/callback"]),
+      JSON.stringify(["authorization_code"]),
+      JSON.stringify(["code"]),
+      "none",
+      1,
+      now,
+      now,
+    )
+    .run();
+
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO oauthClientResource (id, clientId, resourceId, createdAt)
+     VALUES (?, ?, ?, ?)`,
+  )
+    .bind(crypto.randomUUID(), clientId, "https://example.com/mcp", now)
+    .run();
+}
+
 /**
- * Signs up a user (creating their personal company as admin), registers a test OAuth
- * client via DCR fallback, completes PKCE + consent, and returns an access token + userId.
+ * Signs up a user (creating their personal company as admin), uses a pre-registered
+ * test OAuth client, completes PKCE + consent, and returns an access token + userId.
  */
 async function signUpAndGetToken(
   name: string,
   email: string,
 ): Promise<{ accessToken: string; userId: string; orgId: string }> {
   const password = "test-password-1234";
+  const clientId = "test-mcp-client";
+  await ensureTestOAuthClient(clientId);
 
   const signUpRes = await SELF.fetch("https://example.com/api/auth/sign-up/email", {
     method: "POST",
@@ -53,20 +101,6 @@ async function signUpAndGetToken(
     .map((part) => part.split(";")[0].trim())
     .join("; ");
 
-  const regRes = await SELF.fetch("https://example.com/api/auth/oauth2/register", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      client_name: "Test MCP Client",
-      redirect_uris: ["https://client.example/callback"],
-      grant_types: ["authorization_code"],
-      response_types: ["code"],
-      token_endpoint_auth_method: "none",
-    }),
-  });
-  expect(regRes.status).toBe(201);
-  const regData = (await regRes.json()) as { client_id: string };
-
   const verifierBytes = crypto.getRandomValues(new Uint8Array(32));
   const codeVerifier = base64Url(verifierBytes.buffer);
   const challengeDigest = await crypto.subtle.digest(
@@ -77,7 +111,7 @@ async function signUpAndGetToken(
 
   const authUrl = new URL("https://example.com/api/auth/oauth2/authorize");
   authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("client_id", regData.client_id);
+  authUrl.searchParams.set("client_id", clientId);
   authUrl.searchParams.set("redirect_uri", "https://client.example/callback");
   authUrl.searchParams.set("scope", "openid profile email");
   authUrl.searchParams.set("code_challenge", codeChallenge);
@@ -115,7 +149,7 @@ async function signUpAndGetToken(
     grant_type: "authorization_code",
     code: code!,
     redirect_uri: "https://client.example/callback",
-    client_id: regData.client_id,
+    client_id: clientId,
     code_verifier: codeVerifier,
     resource: "https://example.com/mcp",
   });
@@ -390,5 +424,97 @@ describe("learn-mcp-step-04 notes MCP server", () => {
     expect(readRes.result?.contents?.[0]?.text).toContain("Body for resource test.");
 
     await callTool(alice.accessToken, 34, "delete_note", { id: note.id });
+  });
+
+  it("rejects Dynamic Client Registration when CIMD-only registration is enabled", async () => {
+    const res = await SELF.fetch("https://example.com/api/auth/oauth2/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Unauthenticated DCR Client",
+        redirect_uris: ["https://client.example/callback"],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+
+    expect(res.ok).toBe(false);
+    expect([401, 403, 404]).toContain(res.status);
+    await res.text();
+  });
+
+  it("handles OPTIONS CORS preflight and includes CORS headers on 401 responses at /mcp", async () => {
+    const preflight = await SELF.fetch("https://example.com/mcp", {
+      method: "OPTIONS",
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+    expect(preflight.headers.get("access-control-allow-headers")).toContain("Authorization");
+    await preflight.text();
+
+    const unauthed = await SELF.fetch("https://example.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(unauthed.status).toBe(401);
+    expect(unauthed.headers.get("access-control-allow-origin")).toBe("*");
+    expect(unauthed.headers.get("access-control-expose-headers")).toContain(
+      "WWW-Authenticate",
+    );
+    await unauthed.text();
+  });
+
+  it.each([301, 302, 303, 307, 308])(
+    "CIMD fetcher refuses HTTP %i redirects",
+    async (status) => {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status,
+            headers: { location: "https://evil.example/client.json" },
+          }),
+        );
+
+      try {
+        await expect(
+          fetchClientMetadataResource("https://client.example/oauth/client.json"),
+        ).rejects.toThrow(`Redirects (${status}) are not allowed`);
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "https://client.example/oauth/client.json",
+          expect.objectContaining({ redirect: "manual" }),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    },
+  );
+
+  it("CIMD fetcher lets 304 Not Modified through for cache revalidation", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+
+    try {
+      const response = await fetchClientMetadataResource(
+        "https://client.example/oauth/client.json",
+        { headers: { "if-none-match": '"etag-1"' } },
+      );
+      expect(response.status).toBe(304);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "https://client.example/oauth/client.json",
+        expect.objectContaining({ redirect: "manual" }),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("CIMD fetcher refuses non-HTTPS metadata URLs", async () => {
+    await expect(
+      fetchClientMetadataResource("http://client.example/oauth/client.json"),
+    ).rejects.toThrow("must use https");
   });
 });

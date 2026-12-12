@@ -48,7 +48,11 @@ export function loginPageHtml(search: string): Response {
         return;
       }
       const params = new URLSearchParams(qs);
-      const next = params.get("redirect") || "/api/auth/oauth2/authorize" + qs;
+      const rawNext = params.get("redirect");
+      const next =
+        rawNext && rawNext.startsWith("/") && !rawNext.startsWith("//")
+          ? rawNext
+          : "/api/auth/oauth2/authorize" + qs;
       window.location.href = next;
     }
     document.getElementById("auth-form").addEventListener("submit", (e) => {
@@ -100,7 +104,10 @@ export function consentPageHtml(search: string): Response {
       const res = await fetch("/api/auth/oauth2/consent" + qs, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ accept, oauth_query: qs.replace(/^\?/, "") }),
+        body: JSON.stringify({
+          accept,
+          oauth_query: qs.startsWith("?") ? qs.slice(1) : qs,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
