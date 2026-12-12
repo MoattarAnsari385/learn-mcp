@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   INVALID_PARAMS,
   McpServer,
@@ -6,11 +6,33 @@ import {
   ResourceNotFoundError,
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { oauthProviderAuthServerMetadata } from "@better-auth/oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
+import { createAuth, type AuthEnv } from "./auth";
+import { consentPageHtml, loginPageHtml } from "./pages";
 
-const NOTE_KEY_PREFIX = "note:";
 const MAX_RESOURCE_LIST_SIZE = 50;
+
+type WorkerEnv = Env & AuthEnv;
+
+interface McpRequestContext {
+  env: WorkerEnv;
+  userId: string;
+  orgId: string;
+  role: string;
+}
+
+const mcpContextStorage = new AsyncLocalStorage<McpRequestContext>();
+
+function getRequestContext(): McpRequestContext {
+  const store = mcpContextStorage.getStore();
+  if (!store) {
+    throw new Error("Missing authenticated MCP request context.");
+  }
+  return store;
+}
 
 const NoteCategorySchema = z.enum(["general", "customer", "followup"]);
 
@@ -39,11 +61,24 @@ const NoteSummarySchema = z.object({
   createdAt: z.string(),
 });
 
+const CompanyMemberSchema = z.object({
+  userId: z.string(),
+  name: z.string(),
+  email: z.string(),
+  role: z.string(),
+  createdAt: z.string(),
+});
+
 type Note = z.infer<typeof NoteSchema>;
 type NoteSummary = z.infer<typeof NoteSummarySchema>;
+type CompanyMember = z.infer<typeof CompanyMemberSchema>;
 
-function noteKvKey(id: string): string {
-  return `${NOTE_KEY_PREFIX}${id}`;
+function noteKvPrefix(orgId: string, userId: string): string {
+  return `org:${orgId}:user:${userId}:note:`;
+}
+
+function noteKvKey(orgId: string, userId: string, id: string): string {
+  return `${noteKvPrefix(orgId, userId)}${id}`;
 }
 
 function errorResult(message: string) {
@@ -68,7 +103,7 @@ function createServer(): McpServer {
     {
       title: "List Notes",
       description:
-        "List saved note summaries (id, title, category, createdAt) from Stockroom's notes store, optionally filtered by category and capped by limit. Returns summaries only; use get_note with an ID to read a note's full body.",
+        "List the signed-in user's saved note summaries (id, title, category, createdAt) from Stockroom's notes store, optionally filtered by category and capped by limit. Returns summaries only; use get_note with an ID to read a note's full body.",
       inputSchema: z.object({
         category: NoteCategorySchema.optional().describe(
           "Optional category filter ('general', 'customer', or 'followup'). Omit to include all categories.",
@@ -95,8 +130,10 @@ function createServer(): McpServer {
       },
     },
     async ({ category, limit }) => {
+      const { env, orgId, userId } = getRequestContext();
       try {
-        const listed = await env.NOTES.list({ prefix: NOTE_KEY_PREFIX });
+        const prefix = noteKvPrefix(orgId, userId);
+        const listed = await env.NOTES.list({ prefix });
         const summaries: NoteSummary[] = [];
         let truncated = listed.list_complete === false;
 
@@ -154,7 +191,7 @@ function createServer(): McpServer {
     {
       title: "Get Note",
       description:
-        "Fetch the full details and body of a single note by its ID. If you do not have the note ID, call list_notes first.",
+        "Fetch the full details and body of a single note owned by the signed-in user. If you do not have the note ID, call list_notes first.",
       inputSchema: z.object({
         id: NoteIdSchema.describe(
           "The note ID returned by list_notes or create_note (for example 'note_1a2b3c').",
@@ -172,8 +209,9 @@ function createServer(): McpServer {
       },
     },
     async ({ id }) => {
+      const { env, orgId, userId } = getRequestContext();
       try {
-        const raw = await env.NOTES.get(noteKvKey(id));
+        const raw = await env.NOTES.get(noteKvKey(orgId, userId, id));
         if (!raw) {
           return errorResult(
             `Note "${id}" was not found. Call list_notes to see available note IDs.`,
@@ -211,7 +249,7 @@ function createServer(): McpServer {
     {
       title: "Create Note",
       description:
-        "Create and persist a new note in Stockroom's notes store with a title, body, and category. Returns the saved note including its generated ID for follow-up get_note or delete_note calls.",
+        "Create and persist a new per-user note in Stockroom's notes store with a title, body, and category. Returns the saved note including its generated ID for follow-up get_note or delete_note calls.",
       inputSchema: z.object({
         title: z
           .string()
@@ -241,6 +279,7 @@ function createServer(): McpServer {
       },
     },
     async ({ title, body, category }) => {
+      const { env, orgId, userId } = getRequestContext();
       try {
         const id = `note_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
         const note: Note = {
@@ -251,7 +290,7 @@ function createServer(): McpServer {
           createdAt: new Date().toISOString(),
         };
 
-        await env.NOTES.put(noteKvKey(id), JSON.stringify(note));
+        await env.NOTES.put(noteKvKey(orgId, userId, id), JSON.stringify(note));
         handler.notify.resourcesChanged();
 
         return {
@@ -277,7 +316,7 @@ function createServer(): McpServer {
     {
       title: "Delete Note",
       description:
-        "Permanently delete a note by its ID from Stockroom's notes store. Call list_notes or get_note first if you are unsure which note ID to delete.",
+        "Permanently delete a note owned by the signed-in user by its ID. Call list_notes or get_note first if you are unsure which note ID to delete.",
       inputSchema: z.object({
         id: NoteIdSchema.describe(
           "The ID of the note to permanently delete (for example 'note_1a2b3c').",
@@ -296,8 +335,9 @@ function createServer(): McpServer {
       },
     },
     async ({ id }) => {
+      const { env, orgId, userId } = getRequestContext();
       try {
-        const key = noteKvKey(id);
+        const key = noteKvKey(orgId, userId, id);
         const existing = await env.NOTES.get(key);
         if (!existing) {
           return errorResult(
@@ -329,12 +369,71 @@ function createServer(): McpServer {
     },
   );
 
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List Company Members",
+      description:
+        "Admin-only tool that lists all members in the signed-in user's current company (userId, name, email, role, createdAt). Non-admin members receive a 403-style error.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        orgId: z.string(),
+        members: z.array(CompanyMemberSchema),
+      }),
+      annotations: {
+        title: "List Company Members",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const { env, orgId, role } = getRequestContext();
+      if (role !== "admin") {
+        return errorResult(
+          "Forbidden (403): only company admins can call list_company_members.",
+        );
+      }
+
+      try {
+        const result = await env.DB.prepare(
+          `SELECT m.userId, u.name, u.email, m.role, m.createdAt
+           FROM member m
+           JOIN user u ON u.id = m.userId
+           WHERE m.organizationId = ?
+           ORDER BY m.createdAt ASC`,
+        )
+          .bind(orgId)
+          .all<CompanyMember>();
+
+        const members = result.results ?? [];
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Company ${orgId} has ${members.length} member(s): ${members.map((m) => `${m.email} (${m.role})`).join(", ")}.`,
+            },
+          ],
+          structuredContent: {
+            orgId,
+            members,
+          },
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown D1 error";
+        return errorResult(`Failed to list company members (${detail}).`);
+      }
+    },
+  );
+
   server.registerResource(
     "note",
     new ResourceTemplate("note://{id}", {
       list: async () => {
+        const { env, orgId, userId } = getRequestContext();
         const listed = await env.NOTES.list({
-          prefix: NOTE_KEY_PREFIX,
+          prefix: noteKvPrefix(orgId, userId),
           limit: MAX_RESOURCE_LIST_SIZE,
         });
         const resources = [];
@@ -370,10 +469,11 @@ function createServer(): McpServer {
     {
       title: "Stockroom Note",
       description:
-        "Read-only Stockroom note resource at note://{id}. resources/list returns at most 50 notes; resources/read can read any note by ID.",
+        "Read-only Stockroom note resource at note://{id}, scoped to the signed-in user. resources/list returns at most 50 notes; resources/read can read any note owned by the user.",
       mimeType: "text/plain",
     },
     async (uri, variables) => {
+      const { env, orgId, userId } = getRequestContext();
       const rawId = Array.isArray(variables.id) ? variables.id[0] : variables.id;
       const idResult = NoteIdSchema.safeParse(rawId);
       if (!idResult.success) {
@@ -384,7 +484,7 @@ function createServer(): McpServer {
       }
 
       const noteId = idResult.data;
-      const raw = await env.NOTES.get(noteKvKey(noteId));
+      const raw = await env.NOTES.get(noteKvKey(orgId, userId, noteId));
       if (!raw) {
         throw new ResourceNotFoundError(uri.href);
       }
@@ -470,11 +570,89 @@ function createServer(): McpServer {
 const handler = createMcpHandler(createServer);
 
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> | Response {
+  async fetch(
+    request: Request,
+    workerEnv: WorkerEnv,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/mcp") {
-      return handler(request, env, ctx);
+
+    if (url.pathname === "/login") {
+      return loginPageHtml(url.search);
     }
+
+    if (url.pathname === "/consent") {
+      return consentPageHtml(url.search);
+    }
+
+    const auth = createAuth(workerEnv, url.origin);
+
+    if (
+      url.pathname === "/.well-known/oauth-authorization-server" ||
+      url.pathname === "/.well-known/oauth-authorization-server/api/auth"
+    ) {
+      return oauthProviderAuthServerMetadata(auth)(request);
+    }
+
+    if (
+      url.pathname.startsWith("/api/auth") ||
+      url.pathname.startsWith("/.well-known/")
+    ) {
+      return auth.handler(request);
+    }
+
+    if (url.pathname === "/mcp") {
+      const protectedHandler = requireMcpAuth(
+        auth,
+        async (authedRequest, claims) => {
+          const userId = claims.sub;
+          const orgId = typeof claims.orgId === "string" ? claims.orgId : undefined;
+          if (!userId || !orgId) {
+            return new Response(
+              JSON.stringify({
+                error: "forbidden",
+                error_description: "Token is missing user or company context.",
+              }),
+              {
+                status: 403,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+
+          // Re-check membership and role in D1 on every request.
+          const membership = await workerEnv.DB.prepare(
+            "SELECT role FROM member WHERE organizationId = ? AND userId = ? LIMIT 1",
+          )
+            .bind(orgId, userId)
+            .first<{ role: string }>();
+
+          if (!membership) {
+            return new Response(
+              JSON.stringify({
+                error: "forbidden",
+                error_description: "User is not a member of this company.",
+              }),
+              {
+                status: 403,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+
+          return mcpContextStorage.run(
+            { env: workerEnv, userId, orgId, role: membership.role },
+            () => handler(authedRequest, workerEnv, ctx),
+          );
+        },
+        {
+          resource: `${url.origin}/mcp`,
+        },
+      );
+
+      return protectedHandler(request);
+    }
+
     return new Response("Not found", { status: 404 });
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<WorkerEnv>;

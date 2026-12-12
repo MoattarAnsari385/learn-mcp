@@ -12,6 +12,9 @@ export default defineConfig({
 			NOTES: bindings.kv({
 				id: "c9c0ee9d2e6947239cb3e491e795778d",
 			}),
+			DB: bindings.d1({
+				id: "d17750e0-7e00-4078-93c8-db758530bd4f",
+			}),
 		},
 	},
 });

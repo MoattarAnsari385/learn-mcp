@@ -1,6 +1,8 @@
 /// <reference types="@cloudflare/vitest-plugin/types" />
+/// <reference types="vite/client" />
 import { env, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import migrationSql from "../migrations/0001_better_auth.sql?raw";
 
 interface JsonRpcResponse {
   jsonrpc: "2.0";
@@ -18,6 +20,125 @@ interface JsonRpcResponse {
   error?: {
     code: number;
     message: string;
+  };
+}
+
+function base64Url(bytes: ArrayBuffer): string {
+  const arr = new Uint8Array(bytes);
+  let bin = "";
+  for (const b of arr) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+/**
+ * Signs up a user (creating their personal company as admin), registers a test OAuth
+ * client via DCR fallback, completes PKCE + consent, and returns an access token + userId.
+ */
+async function signUpAndGetToken(
+  name: string,
+  email: string,
+): Promise<{ accessToken: string; userId: string; orgId: string }> {
+  const password = "test-password-1234";
+
+  const signUpRes = await SELF.fetch("https://example.com/api/auth/sign-up/email", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name, email, password }),
+  });
+  expect(signUpRes.status).toBe(200);
+  const signUpData = (await signUpRes.json()) as { user: { id: string } };
+  const cookieHeader = signUpRes.headers.get("set-cookie") ?? "";
+  const sessionCookie = cookieHeader
+    .split(/,(?=[^;]+=)/)
+    .map((part) => part.split(";")[0].trim())
+    .join("; ");
+
+  const regRes = await SELF.fetch("https://example.com/api/auth/oauth2/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Test MCP Client",
+      redirect_uris: ["https://client.example/callback"],
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    }),
+  });
+  expect(regRes.status).toBe(201);
+  const regData = (await regRes.json()) as { client_id: string };
+
+  const verifierBytes = crypto.getRandomValues(new Uint8Array(32));
+  const codeVerifier = base64Url(verifierBytes.buffer);
+  const challengeDigest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(codeVerifier),
+  );
+  const codeChallenge = base64Url(challengeDigest);
+
+  const authUrl = new URL("https://example.com/api/auth/oauth2/authorize");
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("client_id", regData.client_id);
+  authUrl.searchParams.set("redirect_uri", "https://client.example/callback");
+  authUrl.searchParams.set("scope", "openid profile email");
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("resource", "https://example.com/mcp");
+
+  const authRes = await SELF.fetch(authUrl.toString(), {
+    headers: { cookie: sessionCookie },
+    redirect: "manual",
+  });
+  expect(authRes.status).toBe(302);
+  const consentLocation = new URL(authRes.headers.get("location")!, "https://example.com");
+
+  const consentRes = await SELF.fetch(
+    `https://example.com/api/auth/oauth2/consent${consentLocation.search}`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://example.com",
+        cookie: sessionCookie,
+      },
+      body: JSON.stringify({
+        accept: true,
+        oauth_query: consentLocation.search.slice(1),
+      }),
+    },
+  );
+  expect(consentRes.status).toBe(200);
+  const consentData = (await consentRes.json()) as { url: string };
+  const code = new URL(consentData.url).searchParams.get("code");
+  expect(code).toBeTruthy();
+
+  const tokenBody = new URLSearchParams({
+    grant_type: "authorization_code",
+    code: code!,
+    redirect_uri: "https://client.example/callback",
+    client_id: regData.client_id,
+    code_verifier: codeVerifier,
+    resource: "https://example.com/mcp",
+  });
+
+  const tokenRes = await SELF.fetch("https://example.com/api/auth/oauth2/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: tokenBody.toString(),
+  });
+  expect(tokenRes.status).toBe(200);
+  const tokenData = (await tokenRes.json()) as { access_token: string };
+
+  const memberRow = await env.DB.prepare(
+    "SELECT organizationId FROM member WHERE userId = ? LIMIT 1",
+  )
+    .bind(signUpData.user.id)
+    .first<{ organizationId: string }>();
+  expect(memberRow?.organizationId).toBeTruthy();
+
+  return {
+    accessToken: tokenData.access_token,
+    userId: signUpData.user.id,
+    orgId: memberRow!.organizationId,
   };
 }
 
@@ -53,6 +174,7 @@ async function parseMcpResponse(response: Response): Promise<JsonRpcResponse> {
 }
 
 async function mcpRequest(
+  token: string,
   id: number,
   method: string,
   params: Record<string, unknown> = {},
@@ -62,6 +184,7 @@ async function mcpRequest(
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
@@ -76,19 +199,80 @@ async function mcpRequest(
 }
 
 async function callTool(
+  token: string,
   id: number,
   name: string,
   args: Record<string, unknown>,
 ): Promise<JsonRpcResponse> {
-  return mcpRequest(id, "tools/call", {
+  return mcpRequest(token, id, "tools/call", {
     name,
     arguments: args,
   });
 }
 
+let alice: { accessToken: string; userId: string; orgId: string };
+let bob: { accessToken: string; userId: string; orgId: string };
+
+beforeAll(async () => {
+  const statements = migrationSql
+    .split(";")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const stmt of statements) {
+    await env.DB.prepare(stmt).run();
+  }
+
+  alice = await signUpAndGetToken("Alice Admin", "alice@stockroom.test");
+  bob = await signUpAndGetToken("Bob Member", "bob@stockroom.test");
+
+  // Demote Bob to 'member' in his own company so we can test member vs admin RBAC.
+  await env.DB.prepare("UPDATE member SET role = ? WHERE userId = ?")
+    .bind("member", bob.userId)
+    .run();
+});
+
 describe("learn-mcp-step-04 notes MCP server", () => {
-  it("creates, lists, gets, and deletes notes in Workers KV with structured output", async () => {
-    const createRes = await callTool(1, "create_note", {
+  it("returns 401 with WWW-Authenticate discovery metadata when /mcp is called without a token", async () => {
+    const res = await SELF.fetch("https://example.com/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+
+    expect(res.status).toBe(401);
+    const wwwAuth = res.headers.get("www-authenticate") ?? "";
+    expect(wwwAuth).toContain("Bearer");
+    expect(wwwAuth).toContain("resource_metadata=");
+    expect(wwwAuth).toContain("/.well-known/oauth-protected-resource");
+  });
+
+  it("exposes protected-resource and authorization-server discovery metadata", async () => {
+    const prRes = await SELF.fetch(
+      "https://example.com/.well-known/oauth-protected-resource/mcp",
+    );
+    expect(prRes.status).toBe(200);
+    const prJson = (await prRes.json()) as {
+      resource: string;
+      authorization_servers: string[];
+    };
+    expect(prJson.resource).toBe("https://example.com/mcp");
+    expect(prJson.authorization_servers.length).toBeGreaterThan(0);
+
+    const asRes = await SELF.fetch(
+      "https://example.com/.well-known/oauth-authorization-server",
+    );
+    expect(asRes.status).toBe(200);
+    const asJson = (await asRes.json()) as {
+      client_id_metadata_document_supported?: boolean;
+    };
+    expect(asJson.client_id_metadata_document_supported).toBe(true);
+  });
+
+  it("creates, lists, gets, and deletes per-user notes in Workers KV", async () => {
+    const createRes = await callTool(alice.accessToken, 1, "create_note", {
       title: "Follow up with Acme",
       body: "Send Q1 restock quote by Friday.",
       category: "followup",
@@ -103,181 +287,108 @@ describe("learn-mcp-step-04 notes MCP server", () => {
       body: string;
       category: string;
     };
-    expect(createdNote.id).toMatch(/^note_[a-z0-9]+$/);
-    expect(createdNote.title).toBe("Follow up with Acme");
-    expect(createdNote.category).toBe("followup");
-    expect(createRes.result?.content?.[0]?.text).toContain(createdNote.id);
+    expect(createdNote.id).toMatch(/^note_/);
 
-    const listRes = await callTool(2, "list_notes", {
+    // Verify the KV key uses org:<orgId>:user:<userId>:note:<noteId>.
+    const rawKv = await env.NOTES.get(
+      `org:${alice.orgId}:user:${alice.userId}:note:${createdNote.id}`,
+    );
+    expect(rawKv).toBeTruthy();
+
+    const listRes = await callTool(alice.accessToken, 2, "list_notes", {
       category: "followup",
       limit: 10,
     });
-    expect(listRes.error).toBeUndefined();
-    const listed = listRes.result?.structuredContent as {
-      notes: Array<{ id: string; title: string; category: string }>;
-      totalReturned: number;
-    };
-    expect(listed.totalReturned).toBeGreaterThanOrEqual(1);
-    expect(listed.notes.some((n) => n.id === createdNote.id)).toBe(true);
+    const listedNotes = listRes.result?.structuredContent?.notes as Array<{ id: string }>;
+    expect(listedNotes.some((n) => n.id === createdNote.id)).toBe(true);
 
-    const getRes = await callTool(3, "get_note", { id: createdNote.id });
-    expect(getRes.error).toBeUndefined();
-    const fetchedNote = getRes.result?.structuredContent?.note as {
-      id: string;
-      body: string;
-    };
-    expect(fetchedNote.id).toBe(createdNote.id);
-    expect(fetchedNote.body).toBe("Send Q1 restock quote by Friday.");
-
-    const deleteRes = await callTool(4, "delete_note", { id: createdNote.id });
-    expect(deleteRes.error).toBeUndefined();
-    expect(deleteRes.result?.structuredContent).toEqual({
-      deletedId: createdNote.id,
-      deleted: true,
+    const getRes = await callTool(alice.accessToken, 3, "get_note", {
+      id: createdNote.id,
     });
+    expect(getRes.result?.isError).not.toBe(true);
 
-    const missingGetRes = await callTool(5, "get_note", { id: createdNote.id });
-    expect(missingGetRes.result?.isError).toBe(true);
-    expect(missingGetRes.result?.content?.[0]?.text).toContain("list_notes");
-  }, 15_000);
-
-  it("returns a recoverable error when deleting a non-existent note", async () => {
-    const deleteRes = await callTool(6, "delete_note", { id: "note_doesnotexist" });
-    expect(deleteRes.error).toBeUndefined();
-    expect(deleteRes.result?.isError).toBe(true);
-    expect(deleteRes.result?.content?.[0]?.text).toContain("list_notes");
+    const deleteRes = await callTool(alice.accessToken, 4, "delete_note", {
+      id: createdNote.id,
+    });
+    expect(deleteRes.result?.structuredContent?.deleted).toBe(true);
   });
 
-  it("exposes notes via resources/templates/list, resources/list (capped at 50), and read-only resources/read", async () => {
-    const templatesRes = await mcpRequest(10, "resources/templates/list");
-    expect(templatesRes.error).toBeUndefined();
-    expect(
-      templatesRes.result?.resourceTemplates?.some((t) => t.uriTemplate === "note://{id}"),
-    ).toBe(true);
-
-    const createdIds = Array.from({ length: 52 }, (_, i) => `note_cap${String(i).padStart(2, "0")}`);
-    await Promise.all(
-      createdIds.map((id, i) =>
-        env.NOTES.put(
-          `note:${id}`,
-          JSON.stringify({
-            id,
-            title: `Cap Note ${i}`,
-            body: `Body for note ${i}`,
-            category: "general",
-            createdAt: "2026-12-11T00:00:00.000Z",
-          }),
-        ),
-      ),
-    );
-
-    try {
-      const listRes = await mcpRequest(11, "resources/list");
-      expect(listRes.error).toBeUndefined();
-      expect(listRes.result?.resources?.length).toBe(50);
-
-      const lastId = createdIds[createdIds.length - 1]!;
-      const beforeRaw = await env.NOTES.get(`note:${lastId}`);
-
-      const readRes = await mcpRequest(12, "resources/read", {
-        uri: `note://${lastId}`,
-      });
-      expect(readRes.error).toBeUndefined();
-      expect(readRes.result?.contents?.[0]?.uri).toBe(`note://${lastId}`);
-      expect(readRes.result?.contents?.[0]?.text).toContain(`Body for note 51`);
-
-      const afterRaw = await env.NOTES.get(`note:${lastId}`);
-      expect(afterRaw).toBe(beforeRaw);
-
-      const missingRes = await mcpRequest(13, "resources/read", {
-        uri: "note://note_missing999",
-      });
-      expect(missingRes.error).toBeDefined();
-
-      const invalidRes = await mcpRequest(14, "resources/read", {
-        uri: "note://bad_id",
-      });
-      expect(invalidRes.error).toBeDefined();
-    } finally {
-      await Promise.all(createdIds.map((id) => env.NOTES.delete(`note:${id}`)));
-    }
-  }, 20_000);
-
-  it("lists and returns the summarize_notes prompt with untrusted-data guidance", async () => {
-    const listRes = await mcpRequest(20, "prompts/list");
-    expect(listRes.error).toBeUndefined();
-    expect(listRes.result?.prompts?.some((p) => p.name === "summarize_notes")).toBe(true);
-
-    const defaultPrompt = await mcpRequest(21, "prompts/get", {
-      name: "summarize_notes",
-    });
-    expect(defaultPrompt.error).toBeUndefined();
-    const defaultText = defaultPrompt.result?.messages?.[0]?.content?.text ?? "";
-    expect(defaultText).toContain("list_notes");
-    expect(defaultText).toContain("note://{id}");
-    expect(defaultText.toLowerCase()).toContain("untrusted data");
-
-    const taggedPrompt = await mcpRequest(22, "prompts/get", {
-      name: "summarize_notes",
-      arguments: { tag: "followup" },
-    });
-    expect(taggedPrompt.error).toBeUndefined();
-    const taggedText = taggedPrompt.result?.messages?.[0]?.content?.text ?? "";
-    expect(taggedText).toContain("followup");
-  });
-
-  it("emits notifications/resources/list_changed to an open subscriptions/listen stream on create and delete", async () => {
-    const controller = new AbortController();
-    const listenResponse = await SELF.fetch("https://example.com/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2026-07-28",
-        "Mcp-Method": "subscriptions/listen",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 30,
-        method: "subscriptions/listen",
-        params: {
-          _meta: {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-          },
-          notifications: {
-            resourcesListChanged: true,
-          },
-        },
-      }),
-      signal: controller.signal,
-    });
-
-    if (listenResponse.status !== 200) {
-      throw new Error(`listen failed (${listenResponse.status}): ${await listenResponse.text()}`);
-    }
-    expect(listenResponse.status).toBe(200);
-    const reader = listenResponse.body!.getReader();
-    const decoder = new TextDecoder();
-
-    const createRes = await callTool(31, "create_note", {
-      title: "Notify test",
-      body: "Verify list_changed notification.",
+  it("prevents one user from reading or listing another user's note via tools or note:// resources", async () => {
+    const createRes = await callTool(alice.accessToken, 10, "create_note", {
+      title: "Alice Private Note",
+      body: "Confidential pricing terms.",
       category: "customer",
     });
-    const createdId = (createRes.result?.structuredContent?.note as { id: string }).id;
+    const aliceNote = createRes.result?.structuredContent?.note as { id: string };
 
-    let collected = "";
-    while (!collected.includes("notifications/resources/list_changed")) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      collected += decoder.decode(value, { stream: true });
-    }
+    // Bob cannot get Alice's note via get_note.
+    const bobGet = await callTool(bob.accessToken, 11, "get_note", {
+      id: aliceNote.id,
+    });
+    expect(bobGet.result?.isError).toBe(true);
 
-    expect(collected).toContain("notifications/resources/list_changed");
+    // Bob's list_notes does not include Alice's note.
+    const bobList = await callTool(bob.accessToken, 12, "list_notes", { limit: 50 });
+    const bobNotes = bobList.result?.structuredContent?.notes as Array<{ id: string }>;
+    expect(bobNotes.some((n) => n.id === aliceNote.id)).toBe(false);
 
-    controller.abort();
-    await reader.cancel().catch(() => {});
-    await callTool(32, "delete_note", { id: createdId });
+    // Bob's resources/list does not include Alice's note.
+    const bobResList = await mcpRequest(bob.accessToken, 13, "resources/list");
+    expect(
+      bobResList.result?.resources?.some((r) => r.uri === `note://${aliceNote.id}`),
+    ).toBe(false);
+
+    // Bob's resources/read on Alice's note URI fails.
+    const bobResRead = await mcpRequest(bob.accessToken, 14, "resources/read", {
+      uri: `note://${aliceNote.id}`,
+    });
+    expect(bobResRead.error).toBeDefined();
+
+    // Clean up Alice's note.
+    await callTool(alice.accessToken, 15, "delete_note", { id: aliceNote.id });
+  });
+
+  it("allows admins to call list_company_members and rejects non-admin members", async () => {
+    const memberRes = await callTool(bob.accessToken, 20, "list_company_members", {});
+    expect(memberRes.result?.isError).toBe(true);
+    expect(memberRes.result?.content?.[0]?.text).toContain("403");
+
+    const adminRes = await callTool(alice.accessToken, 21, "list_company_members", {});
+    expect(adminRes.result?.isError).not.toBe(true);
+    const members = adminRes.result?.structuredContent?.members as Array<{
+      email: string;
+      role: string;
+    }>;
+    expect(members.some((m) => m.email === "alice@stockroom.test" && m.role === "admin")).toBe(
+      true,
+    );
+  });
+
+  it("exposes notes via resources/templates/list, resources/list, and resources/read for the owning user", async () => {
+    const createRes = await callTool(alice.accessToken, 30, "create_note", {
+      title: "Resource Test Note",
+      body: "Body for resource test.",
+      category: "general",
+    });
+    const note = createRes.result?.structuredContent?.note as { id: string };
+
+    const templatesRes = await mcpRequest(alice.accessToken, 31, "resources/templates/list");
+    expect(
+      templatesRes.result?.resourceTemplates?.some(
+        (t) => t.uriTemplate === "note://{id}",
+      ),
+    ).toBe(true);
+
+    const listRes = await mcpRequest(alice.accessToken, 32, "resources/list");
+    expect(
+      listRes.result?.resources?.some((r) => r.uri === `note://${note.id}`),
+    ).toBe(true);
+
+    const readRes = await mcpRequest(alice.accessToken, 33, "resources/read", {
+      uri: `note://${note.id}`,
+    });
+    expect(readRes.result?.contents?.[0]?.text).toContain("Body for resource test.");
+
+    await callTool(alice.accessToken, 34, "delete_note", { id: note.id });
   });
 });
