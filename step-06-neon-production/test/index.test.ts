@@ -7,6 +7,9 @@ import pgMigration0001 from "../db/migrations/0001_staging_flat_sales.sql?raw";
 import pgMigration0002 from "../db/migrations/0002_1nf_sales.sql?raw";
 import pgMigration0003 from "../db/migrations/0003_2nf_sales.sql?raw";
 import pgMigration0004 from "../db/migrations/0004_3nf_sales.sql?raw";
+import pgMigration0005 from "../db/migrations/0005_connector_role.sql?raw";
+import pgMigration0006 from "../db/migrations/0006_rls_and_hardening.sql?raw";
+import salesQueriesSource from "../src/sales-queries.ts?raw";
 import { fetchClientMetadataResource } from "../src/cimd-fetch";
 import { withPgClient } from "../src/db";
 
@@ -435,6 +438,8 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
       { filename: "0002_1nf_sales.sql", sql: pgMigration0002 },
       { filename: "0003_2nf_sales.sql", sql: pgMigration0003 },
       { filename: "0004_3nf_sales.sql", sql: pgMigration0004 },
+      { filename: "0005_connector_role.sql", sql: pgMigration0005 },
+      { filename: "0006_rls_and_hardening.sql", sql: pgMigration0006 },
     ];
 
     await withPgClient(neonTestUrl, async (client) => {
@@ -466,85 +471,209 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
       }
 
       // Seed alice.orgId from demo-stockroom for isolated test verification.
+      // FORCE RLS applies to the owner too, so read demoOrgId under its context first.
+      await client.query("BEGIN");
+      let demoCategories: Array<{ category_id: string; name: string }> = [];
+      let demoCustomers: Array<{
+        customer_id: string;
+        name: string;
+        email: string;
+        city: string;
+        created_at: Date;
+      }> = [];
+      let demoProducts: Array<{
+        product_id: string;
+        category_id: string;
+        name: string;
+        catalog_price: string;
+      }> = [];
+      let demoOrders: Array<{
+        order_id: string;
+        customer_id: string;
+        order_date: Date;
+        status: string;
+      }> = [];
+      let demoOrderItems: Array<{
+        order_id: string;
+        line_no: number;
+        product_id: string;
+        quantity: number;
+        unit_price: string;
+      }> = [];
+      let demoFlatSales: Array<{
+        order_ref: string;
+        order_date: string;
+        status: string;
+        customer_name: string;
+        customer_email: string;
+        customer_city: string;
+        product_name: string;
+        category_name: string;
+        quantity_text: string;
+        unit_price_text: string;
+      }> = [];
+
+      try {
+        await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+          demoOrgId,
+        ]);
+        demoCategories = (
+          await client.query(
+            "SELECT category_id, name FROM public.categories WHERE org_id = $1",
+            [demoOrgId],
+          )
+        ).rows;
+        demoCustomers = (
+          await client.query(
+            "SELECT customer_id, name, email, city, created_at FROM public.customers WHERE org_id = $1",
+            [demoOrgId],
+          )
+        ).rows;
+        demoProducts = (
+          await client.query(
+            "SELECT product_id, category_id, name, catalog_price FROM public.products WHERE org_id = $1",
+            [demoOrgId],
+          )
+        ).rows;
+        demoOrders = (
+          await client.query(
+            "SELECT order_id, customer_id, order_date, status FROM public.orders WHERE org_id = $1",
+            [demoOrgId],
+          )
+        ).rows;
+        demoOrderItems = (
+          await client.query(
+            "SELECT order_id, line_no, product_id, quantity, unit_price FROM public.order_items WHERE org_id = $1",
+            [demoOrgId],
+          )
+        ).rows;
+        demoFlatSales = (
+          await client.query(
+            `SELECT order_ref, order_date, status, customer_name, customer_email,
+                    customer_city, product_name, category_name, quantity_text, unit_price_text
+             FROM staging.flat_sales WHERE org_id = $1`,
+            [demoOrgId],
+          )
+        ).rows;
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      }
+
       await client.query("BEGIN");
       try {
-        await client.query(
-          `INSERT INTO public.categories (org_id, category_id, name)
-           SELECT $1, category_id, name FROM public.categories WHERE org_id = $2
-           ON CONFLICT (org_id, category_id) DO NOTHING`,
-          [alice.orgId, demoOrgId],
-        );
-        await client.query(
-          `INSERT INTO public.customers (org_id, customer_id, name, email, city, created_at)
-           SELECT $1, customer_id, name, email, city, created_at FROM public.customers WHERE org_id = $2
-           ON CONFLICT (org_id, customer_id) DO NOTHING`,
-          [alice.orgId, demoOrgId],
-        );
-        await client.query(
-          `INSERT INTO public.products (org_id, product_id, category_id, name, catalog_price)
-           SELECT $1, product_id, category_id, name, catalog_price FROM public.products WHERE org_id = $2
-           ON CONFLICT (org_id, product_id) DO NOTHING`,
-          [alice.orgId, demoOrgId],
-        );
-        await client.query(
-          `INSERT INTO public.orders (org_id, order_id, customer_id, order_date, status)
-           SELECT $1, order_id, customer_id, order_date, status FROM public.orders WHERE org_id = $2
-           ON CONFLICT (org_id, order_id) DO NOTHING`,
-          [alice.orgId, demoOrgId],
-        );
-        await client.query(
-          `INSERT INTO public.order_items (org_id, order_id, line_no, product_id, quantity, unit_price)
-           SELECT $1, order_id, line_no, product_id, quantity, unit_price FROM public.order_items WHERE org_id = $2
-           ON CONFLICT (org_id, order_id, line_no) DO NOTHING`,
-          [alice.orgId, demoOrgId],
-        );
+        await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+          alice.orgId,
+        ]);
+        for (const c of demoCategories) {
+          await client.query(
+            `INSERT INTO public.categories (org_id, category_id, name)
+             VALUES ($1, $2, $3) ON CONFLICT (org_id, category_id) DO NOTHING`,
+            [alice.orgId, c.category_id, c.name],
+          );
+        }
+        for (const cu of demoCustomers) {
+          await client.query(
+            `INSERT INTO public.customers (org_id, customer_id, name, email, city, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (org_id, customer_id) DO NOTHING`,
+            [alice.orgId, cu.customer_id, cu.name, cu.email, cu.city, cu.created_at],
+          );
+        }
+        for (const p of demoProducts) {
+          await client.query(
+            `INSERT INTO public.products (org_id, product_id, category_id, name, catalog_price)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (org_id, product_id) DO NOTHING`,
+            [alice.orgId, p.product_id, p.category_id, p.name, p.catalog_price],
+          );
+        }
+        for (const o of demoOrders) {
+          await client.query(
+            `INSERT INTO public.orders (org_id, order_id, customer_id, order_date, status)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (org_id, order_id) DO NOTHING`,
+            [alice.orgId, o.order_id, o.customer_id, o.order_date, o.status],
+          );
+        }
+        for (const oi of demoOrderItems) {
+          await client.query(
+            `INSERT INTO public.order_items (org_id, order_id, line_no, product_id, quantity, unit_price)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (org_id, order_id, line_no) DO NOTHING`,
+            [
+              alice.orgId,
+              oi.order_id,
+              oi.line_no,
+              oi.product_id,
+              oi.quantity,
+              oi.unit_price,
+            ],
+          );
+        }
         await client.query("DELETE FROM staging.flat_sales WHERE org_id = $1", [
           alice.orgId,
         ]);
-        await client.query(
-          `INSERT INTO staging.flat_sales (
-             org_id, order_ref, order_date, status,
-             customer_name, customer_email, customer_city,
-             product_name, category_name, quantity_text, unit_price_text
-           )
-           SELECT
-             $1, order_ref, order_date, status,
-             customer_name, customer_email, customer_city,
-             product_name, category_name, quantity_text, unit_price_text
-           FROM staging.flat_sales WHERE org_id = $2`,
-          [alice.orgId, demoOrgId],
-        );
+        for (const f of demoFlatSales) {
+          await client.query(
+            `INSERT INTO staging.flat_sales (
+               org_id, order_ref, order_date, status,
+               customer_name, customer_email, customer_city,
+               product_name, category_name, quantity_text, unit_price_text
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+            [
+              alice.orgId,
+              f.order_ref,
+              f.order_date,
+              f.status,
+              f.customer_name,
+              f.customer_email,
+              f.customer_city,
+              f.product_name,
+              f.category_name,
+              f.quantity_text,
+              f.unit_price_text,
+            ],
+          );
+        }
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
         throw err;
       }
     });
-  });
+  }, 30_000);
 
   afterAll(async () => {
     if (!neonTestUrl) return;
     await withPgClient(neonTestUrl, async (client) => {
-      await client.query("DELETE FROM public.order_items WHERE org_id = $1", [
-        alice.orgId,
-      ]);
-      await client.query("DELETE FROM public.orders WHERE org_id = $1", [
-        alice.orgId,
-      ]);
-      await client.query("DELETE FROM public.products WHERE org_id = $1", [
-        alice.orgId,
-      ]);
-      await client.query("DELETE FROM public.customers WHERE org_id = $1", [
-        alice.orgId,
-      ]);
-      await client.query("DELETE FROM public.categories WHERE org_id = $1", [
-        alice.orgId,
-      ]);
-      await client.query("DELETE FROM staging.flat_sales WHERE org_id = $1", [
-        alice.orgId,
-      ]);
+      await client.query("BEGIN");
+      try {
+        await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM public.order_items WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM public.orders WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM public.products WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM public.customers WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM public.categories WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("DELETE FROM staging.flat_sales WHERE org_id = $1", [
+          alice.orgId,
+        ]);
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      }
     });
-  });
+  }, 30_000);
 
   it("describe_schema returns the 5 normalized 3NF tables and constraints", async () => {
     const res = await callTool(alice.accessToken, 100, "describe_schema", {});
@@ -610,4 +739,325 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
     expect(carolRes.result?.isError).not.toBe(true);
     expect(carolRes.result?.structuredContent?.rowCount).toBe(0);
   });
+
+  it("verifies stockroom_app has LOGIN, NOBYPASSRLS, and no TRUNCATE privilege", async () => {
+    await withPgClient(neonTestUrl, async (client) => {
+      const roleRes = await client.query<{
+        rolcanlogin: boolean;
+        rolbypassrls: boolean;
+        rolsuper: boolean;
+      }>(
+        `SELECT rolcanlogin, rolbypassrls, rolsuper
+         FROM pg_roles
+         WHERE rolname = 'stockroom_app'`,
+      );
+      expect(roleRes.rows).toHaveLength(1);
+      expect(roleRes.rows[0]?.rolcanlogin).toBe(true);
+      expect(roleRes.rows[0]?.rolbypassrls).toBe(false);
+      expect(roleRes.rows[0]?.rolsuper).toBe(false);
+
+      const tables = [
+        "public.customers",
+        "public.categories",
+        "public.products",
+        "public.orders",
+        "public.order_items",
+        "staging.flat_sales",
+      ];
+      for (const tbl of tables) {
+        const privRes = await client.query<{ can_truncate: boolean }>(
+          `SELECT has_table_privilege('stockroom_app', $1, 'TRUNCATE') AS can_truncate`,
+          [tbl],
+        );
+        expect(privRes.rows[0]?.can_truncate).toBe(false);
+      }
+    });
+  });
+
+  it("list_orders pages with cursor and filters by status/customer/product", async () => {
+    const page1 = await callTool(alice.accessToken, 105, "list_orders", {
+      limit: 2,
+      status: "paid",
+    });
+    expect(page1.result?.isError).not.toBe(true);
+    const p1Orders = page1.result?.structuredContent?.orders as Array<{
+      orderId: string;
+      orderDate: string;
+      customerId: string;
+    }>;
+    expect(p1Orders.length).toBe(2);
+    expect(page1.result?.structuredContent?.hasMore).toBe(true);
+    const nextCursor = page1.result?.structuredContent?.nextCursor as string;
+    expect(typeof nextCursor).toBe("string");
+    expect(page1.result?.content?.[0]?.text).toContain(p1Orders[0]!.orderId);
+
+    const page2 = await callTool(alice.accessToken, 106, "list_orders", {
+      limit: 2,
+      status: "paid",
+      cursor: nextCursor,
+    });
+    expect(page2.result?.isError).not.toBe(true);
+    const p2Orders = page2.result?.structuredContent?.orders as Array<{
+      orderId: string;
+    }>;
+    expect(p2Orders.length).toBeGreaterThan(0);
+    const p1Ids = new Set(p1Orders.map((o) => o.orderId));
+    for (const o of p2Orders) {
+      expect(p1Ids.has(o.orderId)).toBe(false);
+    }
+
+    const byCustomer = await callTool(alice.accessToken, 107, "list_orders", {
+      customerId: p1Orders[0]!.customerId,
+      limit: 5,
+    });
+    expect(byCustomer.result?.isError).not.toBe(true);
+    const custOrders = byCustomer.result?.structuredContent?.orders as Array<{
+      customerId: string;
+    }>;
+    expect(custOrders.length).toBeGreaterThan(0);
+    for (const o of custOrders) {
+      expect(o.customerId).toBe(p1Orders[0]!.customerId);
+    }
+  });
+
+  it("get_sales_summary aggregates by month, product, and customer", async () => {
+    for (const groupBy of ["month", "product", "customer"] as const) {
+      const res = await callTool(alice.accessToken, 108, "get_sales_summary", {
+        groupBy,
+        limit: 5,
+      });
+      expect(res.result?.isError).not.toBe(true);
+      const rows = res.result?.structuredContent?.rows as Array<unknown>;
+      expect(rows.length).toBeGreaterThan(0);
+      expect(res.result?.content?.[0]?.text).toBe(JSON.stringify(rows));
+    }
+  });
+
+  it("create_order inserts order and items atomically with catalog_price and identical not-found errors", async () => {
+    let customerId = "";
+    let productId = "";
+    let catalogPrice = "";
+
+    await withPgClient(neonTestUrl, async (client) => {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+        alice.orgId,
+      ]);
+      const cuRes = await client.query<{ customer_id: string }>(
+        "SELECT customer_id FROM public.customers WHERE org_id = $1 LIMIT 1",
+        [alice.orgId],
+      );
+      const prRes = await client.query<{ product_id: string; catalog_price: string }>(
+        "SELECT product_id, catalog_price::text AS catalog_price FROM public.products WHERE org_id = $1 LIMIT 1",
+        [alice.orgId],
+      );
+      await client.query("COMMIT");
+      customerId = cuRes.rows[0]!.customer_id;
+      productId = prRes.rows[0]!.product_id;
+      catalogPrice = prRes.rows[0]!.catalog_price;
+    });
+
+    const created = await callTool(alice.accessToken, 109, "create_order", {
+      customerId,
+      orderDate: "2026-12-14",
+      status: "pending",
+      items: [{ productId, quantity: 2 }],
+    });
+    expect(created.result?.isError).not.toBe(true);
+    const createdContent = created.result?.structuredContent as {
+      orderId: string;
+      totalAmount: string;
+      items: Array<{ unitPrice: string; quantity: number }>;
+    };
+    expect(createdContent.orderId).toMatch(/^ord_/);
+    expect(createdContent.items[0]?.unitPrice).toBe(catalogPrice);
+    expect(createdContent.totalAmount).toBe(
+      (Number(catalogPrice) * 2).toFixed(2),
+    );
+
+    // Recoverable error on duplicate productId
+    const dupErr = await callTool(alice.accessToken, 110, "create_order", {
+      customerId,
+      items: [
+        { productId, quantity: 1 },
+        { productId, quantity: 2 },
+      ],
+    });
+    expect(dupErr.result?.isError).toBe(true);
+    expect(dupErr.result?.content?.[0]?.text).toContain("Duplicate productId");
+
+    // Identical "not found" error for nonexistent customer vs another company's customer
+    const carol = await signUpAndGetToken("Carol CreateOrder", "carol-order@otherco.test");
+    const missingCust = await callTool(carol.accessToken, 111, "create_order", {
+      customerId: "cust_does_not_exist",
+      items: [{ productId, quantity: 1 }],
+    });
+    const otherTenantCust = await callTool(carol.accessToken, 112, "create_order", {
+      customerId,
+      items: [{ productId, quantity: 1 }],
+    });
+    expect(missingCust.result?.isError).toBe(true);
+    expect(otherTenantCust.result?.isError).toBe(true);
+    expect(missingCust.result?.content?.[0]?.text).toBe(
+      otherTenantCust.result?.content?.[0]?.text,
+    );
+  }, 30_000);
+
+  it("passes the cross-tenant RLS data matrix and catches planted bugs 1 & 2 (while static check catches bug 3)", async () => {
+    const carol = await signUpAndGetToken("Carol Matrix", "carol-matrix@otherco.test");
+
+    // 1. Data matrix across every business table (SELECT, unset tenant, cross-tenant INSERT/UPDATE/DELETE)
+    const businessTables = [
+      "public.customers",
+      "public.categories",
+      "public.products",
+      "public.orders",
+      "public.order_items",
+      "staging.flat_sales",
+    ];
+
+    await withPgClient(neonTestUrl, async (client) => {
+      // Allow the test owner connection to assume stockroom_app (NOBYPASSRLS) via SET LOCAL ROLE.
+      await client.query(
+        "DO $$ BEGIN EXECUTE format('GRANT stockroom_app TO %I', current_user); END $$;",
+      );
+
+      // Without app.tenant_id set, stockroom_app (NOBYPASSRLS) fails closed (0 rows).
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE stockroom_app");
+      for (const tbl of businessTables) {
+        const unsetRes = await client.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${tbl}`,
+        );
+        expect(Number(unsetRes.rows[0]?.cnt)).toBe(0);
+      }
+      await client.query("ROLLBACK");
+
+      // Acting as carol.orgId as stockroom_app: 0 of alice.orgId's rows are visible or updatable.
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE stockroom_app");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+        carol.orgId,
+      ]);
+      for (const tbl of businessTables) {
+        const readRes = await client.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${tbl} WHERE org_id = $1`,
+          [alice.orgId],
+        );
+        expect(Number(readRes.rows[0]?.cnt)).toBe(0);
+      }
+      const updRes = await client.query(
+        "UPDATE public.orders SET status = 'cancelled' WHERE org_id = $1",
+        [alice.orgId],
+      );
+      expect(updRes.rowCount).toBe(0);
+
+      // Cross-tenant INSERT into alice.orgId must fail with RLS violation (42501).
+      await expect(
+        client.query(
+          `INSERT INTO public.categories (org_id, category_id, name)
+           VALUES ($1, 'cat_leak_test', 'Leak Category')`,
+          [alice.orgId],
+        ),
+      ).rejects.toThrow(/row-level security/i);
+      await client.query("ROLLBACK");
+
+      // 2. Planted Bug 1 (inside a rolled-back test transaction): WITH CHECK (true)
+      // Data matrix MUST catch this because cross-tenant INSERT succeeds!
+      await client.query("BEGIN");
+      await client.query(
+        `ALTER POLICY tenant_isolation ON public.categories WITH CHECK (true)`,
+      );
+      await client.query("SET LOCAL ROLE stockroom_app");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+        carol.orgId,
+      ]);
+      const bug1Insert = await client.query(
+        `INSERT INTO public.categories (org_id, category_id, name)
+         VALUES ($1, 'cat_bug1_test', 'Planted Bug 1')`,
+        [alice.orgId],
+      );
+      expect(bug1Insert.rowCount).toBe(1);
+      console.log("[PLANTED BUG 1 CAUGHT BY DATA MATRIX] WITH CHECK (true) allowed cross-tenant INSERT.");
+      await client.query("ROLLBACK");
+
+      // 3. Planted Bug 2 (in-test simulation): query outside forTenant on a pooled connection
+      // where session-level app.tenant_id was left set to alice.orgId.
+      // Data matrix MUST catch this because carol sees alice's rows!
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE stockroom_app");
+      await client.query("SELECT set_config('app.tenant_id', $1, false)", [
+        alice.orgId,
+      ]);
+      const leakedRows = await client.query<{ cnt: string }>(
+        "SELECT count(*)::text AS cnt FROM public.orders",
+      );
+      expect(Number(leakedRows.rows[0]?.cnt)).toBeGreaterThan(0);
+      console.log("[PLANTED BUG 2 CAUGHT BY DATA MATRIX] Query outside forTenant leaked alice rows on pooled connection.");
+      await client.query("SELECT set_config('app.tenant_id', '', false)");
+      await client.query("ROLLBACK");
+
+      // 4. Planted Bug 3: query missing org_id in WHERE clause while inside forTenant.
+      // Data matrix CANNOT catch this because RLS still hides alice's rows from carol!
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE stockroom_app");
+      await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+        carol.orgId,
+      ]);
+      const bug3Rows = await client.query(
+        "SELECT order_id FROM public.orders WHERE status = 'paid'",
+      );
+      expect(bug3Rows.rowCount).toBe(0);
+      console.log("[PLANTED BUG 3 MISSED BY DATA MATRIX] Query without org_id in WHERE still returned 0 rows under RLS.");
+      await client.query("ROLLBACK");
+    });
+
+    // Data matrix across MCP tools as carol
+    const carolOrders = await callTool(carol.accessToken, 113, "list_orders", {
+      limit: 10,
+    });
+    expect(carolOrders.result?.isError).not.toBe(true);
+    expect(carolOrders.result?.structuredContent?.orders).toEqual([]);
+
+    const carolSummary = await callTool(
+      carol.accessToken,
+      114,
+      "get_sales_summary",
+      { groupBy: "month" },
+    );
+    expect(carolSummary.result?.isError).not.toBe(true);
+    expect(carolSummary.result?.structuredContent?.rows).toEqual([]);
+
+    // 5. Static query check: verifies every business SQL query in src/sales-queries.ts
+    // filters by org_id, and proves it catches Planted Bug 3.
+    const findQueriesMissingOrgId = (source: string): string[] => {
+      const sqlBlocks = [...source.matchAll(/`([^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*)`/gi)];
+      const businessTableRe =
+        /\b(?:public\.)?(?:customers|categories|products|orders|order_items)\b|\bstaging\.flat_sales\b/i;
+      const missing: string[] = [];
+      for (const m of sqlBlocks) {
+        const sql = m[1]!;
+        if (
+          businessTableRe.test(sql) &&
+          !/information_schema/i.test(sql) &&
+          !/\borg_id\b/i.test(sql)
+        ) {
+          missing.push(sql.trim().slice(0, 80));
+        }
+      }
+      return missing;
+    };
+
+    const plantedBug3Source =
+      salesQueriesSource +
+      "\nconst badQuery = `SELECT order_id FROM public.orders WHERE status = 'paid'`;\n";
+    const plantedViolations = findQueriesMissingOrgId(plantedBug3Source);
+    expect(plantedViolations.length).toBe(1);
+    console.log(
+      `[PLANTED BUG 3 CAUGHT BY STATIC QUERY CHECK] Flagged query without org_id: ${plantedViolations[0]}`,
+    );
+
+    // Real src/sales-queries.ts must have 0 violations.
+    expect(findQueriesMissingOrgId(salesQueriesSource)).toEqual([]);
+  }, 30_000);
 });

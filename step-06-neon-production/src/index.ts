@@ -5,18 +5,26 @@ import { oauthProviderAuthServerMetadata } from "@better-auth/oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { createAuth, type AuthEnv } from "./auth";
-import { withPgClient } from "./db";
+import { forTenant } from "./db";
 import { consentPageHtml, loginPageHtml } from "./pages";
 import {
   BusinessQuestionSchema,
+  createOrder,
+  CreateOrderInputSchema,
   DesignComparisonSchema,
   describeSalesSchema,
+  getSalesSummary,
+  listOrders,
+  ListOrdersInputSchema,
   runBusinessQuestion,
   runDesignComparison,
+  SalesSummaryGroupBySchema,
+  SalesSummaryInputSchema,
 } from "./sales-queries";
 
 type WorkerEnv = Env &
   AuthEnv & {
+    HYPERDRIVE?: Hyperdrive;
     NEON_URL?: string;
   };
 
@@ -46,16 +54,6 @@ const CompanyMemberSchema = z.object({
 });
 
 type CompanyMember = z.infer<typeof CompanyMemberSchema>;
-
-function requireNeonUrl(env: WorkerEnv): string {
-  const url = env.NEON_URL;
-  if (!url || url.startsWith("replace-with-")) {
-    throw new Error(
-      "NEON_URL is not configured. Set NEON_URL in .dev.vars for local dev or as a Worker secret for production.",
-    );
-  }
-  return url;
-}
 
 const MAX_TEXT_ROWS = 50;
 
@@ -117,10 +115,9 @@ function createServer(): McpServer {
       },
     },
     async () => {
-      const { env } = getRequestContext();
+      const { env, orgId } = getRequestContext();
       try {
-        const neonUrl = requireNeonUrl(env);
-        const schema = await withPgClient(neonUrl, (client) =>
+        const schema = await forTenant({ env, orgId }, (client) =>
           describeSalesSchema(client),
         );
         return {
@@ -167,8 +164,7 @@ function createServer(): McpServer {
     async ({ question }) => {
       const { env, orgId } = getRequestContext();
       try {
-        const neonUrl = requireNeonUrl(env);
-        const result = await withPgClient(neonUrl, (client) =>
+        const result = await forTenant({ env, orgId }, (client) =>
           runBusinessQuestion(client, orgId, question),
         );
         const truncatedNote =
@@ -219,8 +215,7 @@ function createServer(): McpServer {
     async ({ comparison }) => {
       const { env, orgId } = getRequestContext();
       try {
-        const neonUrl = requireNeonUrl(env);
-        const result = await withPgClient(neonUrl, (client) =>
+        const result = await forTenant({ env, orgId }, (client) =>
           runDesignComparison(client, orgId, comparison),
         );
         return {
@@ -296,6 +291,153 @@ function createServer(): McpServer {
       } catch (err) {
         const detail = err instanceof Error ? err.message : "Unknown D1 error";
         return errorResult(`Failed to list company members (${detail}).`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_orders",
+    {
+      title: "List Orders",
+      description:
+        "List orders for the signed-in company with optional filters (date range, customerId, productId, status) and keyset cursor pagination. Returns compact order summaries and a nextCursor when more pages exist.",
+      inputSchema: ListOrdersInputSchema,
+      outputSchema: z.object({
+        orders: z.array(
+          z.object({
+            orderId: z.string(),
+            orderDate: z.string(),
+            status: z.string(),
+            customerId: z.string(),
+            customerName: z.string(),
+            itemCount: z.number(),
+            totalAmount: z.string(),
+          }),
+        ),
+        hasMore: z.boolean(),
+        nextCursor: z.string().nullable(),
+      }),
+      annotations: {
+        title: "List Orders",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input) => {
+      const { env, orgId } = getRequestContext();
+      try {
+        const result = await forTenant({ env, orgId }, (client) =>
+          listOrders(client, orgId, input),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result),
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown Postgres error";
+        return errorResult(`Failed to list orders (${detail}).`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_sales_summary",
+    {
+      title: "Get Sales Summary",
+      description:
+        "Summarize paid sales for the signed-in company grouped by month, product, or customer, with optional date range filters and a small row limit.",
+      inputSchema: SalesSummaryInputSchema,
+      outputSchema: z.object({
+        groupBy: SalesSummaryGroupBySchema,
+        rows: z.array(z.record(z.string(), z.unknown())),
+      }),
+      annotations: {
+        title: "Get Sales Summary",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input) => {
+      const { env, orgId } = getRequestContext();
+      try {
+        const result = await forTenant({ env, orgId }, (client) =>
+          getSalesSummary(client, orgId, input),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result.rows),
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown Postgres error";
+        return errorResult(`Failed to get sales summary (${detail}).`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      title: "Create Order",
+      description:
+        "Create a new order and its order_items in a single transaction for the signed-in company, copying each product's current catalog_price into unit_price.",
+      inputSchema: CreateOrderInputSchema,
+      outputSchema: z.object({
+        orderId: z.string(),
+        orderDate: z.string(),
+        status: z.enum(["pending", "paid"]),
+        customerId: z.string(),
+        customerName: z.string(),
+        totalAmount: z.string(),
+        items: z.array(
+          z.object({
+            lineNo: z.number(),
+            productId: z.string(),
+            productName: z.string(),
+            quantity: z.number(),
+            unitPrice: z.string(),
+          }),
+        ),
+      }),
+      annotations: {
+        title: "Create Order",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (input) => {
+      const { env, orgId } = getRequestContext();
+      try {
+        const result = await forTenant({ env, orgId }, (client) =>
+          createOrder(client, orgId, input),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result),
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Unknown Postgres error";
+        return errorResult(`Failed to create order (${detail}).`);
       }
     },
   );

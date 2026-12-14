@@ -408,3 +408,367 @@ export async function runDesignComparison(
     }
   }
 }
+
+const IsoDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD date format.");
+
+export const OrderStatusSchema = z.enum(["paid", "pending", "cancelled"]);
+
+export const ListOrdersInputSchema = z.object({
+  fromDate: IsoDateSchema.optional(),
+  toDate: IsoDateSchema.optional(),
+  customerId: z.string().min(1).max(64).optional(),
+  productId: z.string().min(1).max(64).optional(),
+  status: OrderStatusSchema.optional(),
+  limit: z.number().int().min(1).max(25).default(10),
+  cursor: z.string().min(1).max(256).optional(),
+});
+
+export type ListOrdersInput = z.infer<typeof ListOrdersInputSchema>;
+
+const OrderCursorSchema = z.object({
+  orderDate: IsoDateSchema,
+  orderId: z.string().min(1).max(64),
+});
+
+function encodeOrderCursor(orderDate: string, orderId: string): string {
+  return Buffer.from(JSON.stringify({ orderDate, orderId }), "utf8").toString(
+    "base64url",
+  );
+}
+
+function decodeOrderCursor(cursor: string): { orderDate: string; orderId: string } {
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf8");
+    return OrderCursorSchema.parse(JSON.parse(raw));
+  } catch {
+    throw new Error("Invalid pagination cursor. Omit cursor to start from the first page.");
+  }
+}
+
+export async function listOrders(
+  client: Client,
+  orgId: string,
+  input: ListOrdersInput,
+) {
+  const params: unknown[] = [orgId];
+  const conditions: string[] = ["o.org_id = $1"];
+
+  if (input.fromDate) {
+    params.push(input.fromDate);
+    conditions.push(`o.order_date >= $${params.length}::date`);
+  }
+  if (input.toDate) {
+    params.push(input.toDate);
+    conditions.push(`o.order_date <= $${params.length}::date`);
+  }
+  if (input.customerId) {
+    params.push(input.customerId);
+    conditions.push(`o.customer_id = $${params.length}`);
+  }
+  if (input.status) {
+    params.push(input.status);
+    conditions.push(`o.status = $${params.length}`);
+  }
+  if (input.productId) {
+    params.push(input.productId);
+    conditions.push(
+      `EXISTS (
+         SELECT 1 FROM public.order_items oi_filter
+         WHERE oi_filter.org_id = o.org_id
+           AND oi_filter.order_id = o.order_id
+           AND oi_filter.product_id = $${params.length}
+       )`,
+    );
+  }
+  if (input.cursor) {
+    const decoded = decodeOrderCursor(input.cursor);
+    params.push(decoded.orderDate);
+    const dateParam = `$${params.length}::date`;
+    params.push(decoded.orderId);
+    const idParam = `$${params.length}`;
+    conditions.push(`(o.order_date, o.order_id) < (${dateParam}, ${idParam})`);
+  }
+
+  params.push(input.limit + 1);
+  const limitParam = `$${params.length}`;
+
+  const result = await client.query<{
+    order_id: string;
+    order_date: string;
+    status: string;
+    customer_id: string;
+    customer_name: string;
+    item_count: number;
+    total_amount: string;
+  }>(
+    `SELECT
+       o.order_id,
+       to_char(o.order_date, 'YYYY-MM-DD') AS order_date,
+       o.status,
+       o.customer_id,
+       cu.name AS customer_name,
+       COUNT(oi.line_no)::int AS item_count,
+       COALESCE(ROUND(SUM(oi.quantity * oi.unit_price), 2), 0)::text AS total_amount
+     FROM public.orders o
+     JOIN public.customers cu
+       ON cu.org_id = o.org_id AND cu.customer_id = o.customer_id
+     LEFT JOIN public.order_items oi
+       ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+     WHERE ${conditions.join(" AND ")}
+     GROUP BY o.order_id, o.order_date, o.status, o.customer_id, cu.name
+     ORDER BY o.order_date DESC, o.order_id DESC
+     LIMIT ${limitParam}`,
+    params,
+  );
+
+  const hasMore = result.rows.length > input.limit;
+  const pageRows = result.rows.slice(0, input.limit).map((r) => ({
+    orderId: r.order_id,
+    orderDate: r.order_date,
+    status: r.status,
+    customerId: r.customer_id,
+    customerName: r.customer_name,
+    itemCount: r.item_count,
+    totalAmount: r.total_amount,
+  }));
+
+  const last = pageRows[pageRows.length - 1];
+  const nextCursor =
+    hasMore && last ? encodeOrderCursor(last.orderDate, last.orderId) : null;
+
+  return {
+    orders: pageRows,
+    hasMore,
+    nextCursor,
+  };
+}
+
+export const SalesSummaryGroupBySchema = z.enum(["month", "product", "customer"]);
+
+export const SalesSummaryInputSchema = z.object({
+  groupBy: SalesSummaryGroupBySchema,
+  fromDate: IsoDateSchema.optional(),
+  toDate: IsoDateSchema.optional(),
+  limit: z.number().int().min(1).max(25).default(12),
+});
+
+export type SalesSummaryInput = z.infer<typeof SalesSummaryInputSchema>;
+
+export async function getSalesSummary(
+  client: Client,
+  orgId: string,
+  input: SalesSummaryInput,
+) {
+  const params: unknown[] = [orgId];
+  const conditions: string[] = ["o.org_id = $1", "o.status = 'paid'"];
+
+  if (input.fromDate) {
+    params.push(input.fromDate);
+    conditions.push(`o.order_date >= $${params.length}::date`);
+  }
+  if (input.toDate) {
+    params.push(input.toDate);
+    conditions.push(`o.order_date <= $${params.length}::date`);
+  }
+
+  params.push(input.limit);
+  const limitParam = `$${params.length}`;
+  const whereSql = conditions.join(" AND ");
+
+  switch (input.groupBy) {
+    case "month": {
+      const res = await client.query<{
+        month: string;
+        order_count: number;
+        revenue: string;
+      }>(
+        `SELECT
+           to_char(date_trunc('month', o.order_date), 'YYYY-MM') AS month,
+           COUNT(DISTINCT o.order_id)::int AS order_count,
+           ROUND(SUM(oi.quantity * oi.unit_price), 2)::text AS revenue
+         FROM public.orders o
+         JOIN public.order_items oi
+           ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+         WHERE ${whereSql}
+         GROUP BY 1
+         ORDER BY 1 ASC
+         LIMIT ${limitParam}`,
+        params,
+      );
+      return { groupBy: input.groupBy, rows: res.rows };
+    }
+
+    case "product": {
+      const res = await client.query<{
+        product_id: string;
+        product_name: string;
+        category_name: string;
+        units_sold: number;
+        revenue: string;
+      }>(
+        `SELECT
+           p.product_id,
+           p.name AS product_name,
+           c.name AS category_name,
+           SUM(oi.quantity)::int AS units_sold,
+           ROUND(SUM(oi.quantity * oi.unit_price), 2)::text AS revenue
+         FROM public.order_items oi
+         JOIN public.orders o
+           ON o.org_id = oi.org_id AND o.order_id = oi.order_id
+         JOIN public.products p
+           ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+         JOIN public.categories c
+           ON c.org_id = p.org_id AND c.category_id = p.category_id
+         WHERE ${whereSql}
+         GROUP BY p.product_id, p.name, c.name
+         ORDER BY SUM(oi.quantity * oi.unit_price) DESC, units_sold DESC
+         LIMIT ${limitParam}`,
+        params,
+      );
+      return { groupBy: input.groupBy, rows: res.rows };
+    }
+
+    case "customer": {
+      const res = await client.query<{
+        customer_id: string;
+        customer_name: string;
+        city: string;
+        order_count: number;
+        total_spend: string;
+      }>(
+        `SELECT
+           cu.customer_id,
+           cu.name AS customer_name,
+           cu.city,
+           COUNT(DISTINCT o.order_id)::int AS order_count,
+           ROUND(SUM(oi.quantity * oi.unit_price), 2)::text AS total_spend
+         FROM public.customers cu
+         JOIN public.orders o
+           ON o.org_id = cu.org_id AND o.customer_id = cu.customer_id
+         JOIN public.order_items oi
+           ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+         WHERE ${whereSql}
+         GROUP BY cu.customer_id, cu.name, cu.city
+         ORDER BY SUM(oi.quantity * oi.unit_price) DESC, order_count DESC
+         LIMIT ${limitParam}`,
+        params,
+      );
+      return { groupBy: input.groupBy, rows: res.rows };
+    }
+  }
+}
+
+export const CreateOrderInputSchema = z.object({
+  customerId: z.string().min(1).max(64),
+  orderDate: IsoDateSchema.optional(),
+  status: z.enum(["pending", "paid"]).default("pending"),
+  items: z
+    .array(
+      z.object({
+        productId: z.string().min(1).max(64),
+        quantity: z.number().int().min(1).max(1000),
+      }),
+    )
+    .min(1)
+    .max(20),
+});
+
+export type CreateOrderInput = z.infer<typeof CreateOrderInputSchema>;
+
+export async function createOrder(
+  client: Client,
+  orgId: string,
+  input: CreateOrderInput,
+) {
+  const seenProducts = new Set<string>();
+  for (const item of input.items) {
+    if (seenProducts.has(item.productId)) {
+      throw new Error(
+        `Duplicate productId "${item.productId}" in order items. Combine quantities into a single line.`,
+      );
+    }
+    seenProducts.add(item.productId);
+  }
+
+  const customerRes = await client.query<{ customer_id: string; name: string }>(
+    `SELECT customer_id, name
+     FROM public.customers
+     WHERE org_id = $1 AND customer_id = $2
+     LIMIT 1`,
+    [orgId, input.customerId],
+  );
+  if (customerRes.rows.length === 0) {
+    // Identical message whether the ID is missing or belongs to another company.
+    throw new Error("Customer not found.");
+  }
+
+  const productIds = input.items.map((i) => i.productId);
+  const productsRes = await client.query<{
+    product_id: string;
+    name: string;
+    catalog_price: string;
+  }>(
+    `SELECT product_id, name, catalog_price::text AS catalog_price
+     FROM public.products
+     WHERE org_id = $1 AND product_id = ANY($2::text[])`,
+    [orgId, productIds],
+  );
+
+  const productById = new Map(productsRes.rows.map((p) => [p.product_id, p]));
+  for (const item of input.items) {
+    if (!productById.has(item.productId)) {
+      throw new Error("Product not found.");
+    }
+  }
+
+  const orderDate = input.orderDate ?? new Date().toISOString().slice(0, 10);
+  const orderId = `ord_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+
+  await client.query(
+    `INSERT INTO public.orders (org_id, order_id, customer_id, order_date, status)
+     VALUES ($1, $2, $3, $4::date, $5)`,
+    [orgId, orderId, input.customerId, orderDate, input.status],
+  );
+
+  const createdItems: Array<{
+    lineNo: number;
+    productId: string;
+    productName: string;
+    quantity: number;
+    unitPrice: string;
+  }> = [];
+
+  let totalCents = 0;
+  for (let idx = 0; idx < input.items.length; idx++) {
+    const item = input.items[idx]!;
+    const product = productById.get(item.productId)!;
+    const lineNo = idx + 1;
+
+    await client.query(
+      `INSERT INTO public.order_items (org_id, order_id, line_no, product_id, quantity, unit_price)
+       VALUES ($1, $2, $3, $4, $5, $6::numeric)`,
+      [orgId, orderId, lineNo, item.productId, item.quantity, product.catalog_price],
+    );
+
+    totalCents += Math.round(Number(product.catalog_price) * 100) * item.quantity;
+    createdItems.push({
+      lineNo,
+      productId: item.productId,
+      productName: product.name,
+      quantity: item.quantity,
+      unitPrice: product.catalog_price,
+    });
+  }
+
+  return {
+    orderId,
+    orderDate,
+    status: input.status,
+    customerId: input.customerId,
+    customerName: customerRes.rows[0]!.name,
+    totalAmount: (totalCents / 100).toFixed(2),
+    items: createdItems,
+  };
+}
