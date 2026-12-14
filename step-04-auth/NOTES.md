@@ -34,7 +34,14 @@ Live MCP URL: https://learn-mcp-step-04.moattar-mcp.workers.dev/mcp
 - **Typecheck & tests:** `npm run typecheck` and `npm test` (15 Vitest tests in the Workers runtime).
 - **Remote deploy & secrets:** Apply remote D1 migrations with `npx cf d1 migrations apply d17750e0-7e00-4078-93c8-db758530bd4f`, deploy with `npm run deploy` (`cf deploy`), set `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL` in your own terminal using `npx cf workers secrets update <NAME>` (never committed), and redeploy if needed.
 
-Defence video: (add link)
+Defence video: https://drive.google.com/file/d/1LoJQAuIXTTDFRYFUMXc7vA2JTHY99CGZ/view?usp=sharing
+
+## Defence (written)
+
+1. **It works:** I connected the deployed `/mcp` server from both Claude and ChatGPT, signed in through the OAuth flow, and created and listed notes.
+2. **One tool end to end:** When `create_note` runs, the server first verifies the bearer token, reads my user ID and company from the verified token claims, writes the note to Workers KV under `org:<orgId>:user:<userId>:note:<noteId>`, and returns both a short text summary and structured JSON output.
+3. **Tenant isolation:** The company always comes from the verified token and never from tool arguments, so when a second user signs in they see an empty note list, which is shown in `isolation.png` and verified by the Vitest cross-user test.
+4. **One change I made:** After running the security review, I turned off open Dynamic Client Registration so clients connect with CIMD only, and then re-tested sign-in in both Claude and ChatGPT.
 
 ## Reflection
 
