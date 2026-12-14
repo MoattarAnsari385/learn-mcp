@@ -1,0 +1,5 @@
+# Copy this file to .dev.vars for local development. Never commit .dev.vars.
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-secret
+BETTER_AUTH_URL=http://localhost:8787
+NEON_URL=replace-with-your-neon-connection-string
+NEON_TEST_URL=replace-with-your-neon-test-branch-connection-string
