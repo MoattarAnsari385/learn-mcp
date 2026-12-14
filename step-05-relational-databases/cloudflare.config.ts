@@ -3,7 +3,7 @@ import { bindings, defineConfig } from "cf/config";
 export default defineConfig({
 	worker: {
 		name: "learn-mcp-step-05",
-		compatibilityDate: "2026-12-12",
+		compatibilityDate: "2026-12-13",
 		entrypoint: "src/index.ts",
 		observability: {
 			enabled: true,

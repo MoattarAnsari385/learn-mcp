@@ -1,4 +1,4 @@
-Live URL: <paste your deployed https://learn-mcp-step-05.<subdomain>.workers.dev/mcp URL after deploy>
+Live MCP URL: https://learn-mcp-step-05.moattar-mcp.workers.dev/mcp
 
 # Step 05 Notes: Relational Databases and Normal Forms
 
@@ -78,12 +78,28 @@ erDiagram
   }
 ```
 
+## How to run, test and deploy
+
+From `step-05-relational-databases/`:
+
+```powershell
+npm install
+npm run db:migrate            # applies db/migrations/*.sql to NEON_URL
+npm run db:seed -- <orgId>    # copies demo-stockroom sales rows into your org
+npm run dev                   # starts local Worker at http://localhost:8787
+npm run typecheck             # generates Worker types and runs tsc
+npm test                      # runs Vitest (uses NEON_TEST_URL when set)
+npm run deploy                # builds and deploys to Cloudflare Workers
+```
+
+Set production secrets in your own terminal before deploying: `npx cf workers secrets update BETTER_AUTH_SECRET`, `npx cf workers secrets update BETTER_AUTH_URL`, and `npx cf workers secrets update NEON_URL`.
+
 ## Practice
 
 Practice: <fill in your answers before opening the key>
 
 ## Reflection
 
-- What I learned:
-- What was hard and how I got past it:
-- What I will learn next on my own:
+- What I learned: I learned how to normalize a flat sales spreadsheet through 1NF, 2NF, and 3NF in Neon Postgres and why MCP tools must return query rows in `content[0].text` as well as `structuredContent`.
+- What was hard and how I got past it: The model could not see rows at first until I included the compact JSON rows in the tool's text content, and setting up Neon, D1, and Worker secrets took careful step-by-step verification.
+- What I will learn next on my own: Next, I will learn how to use Cloudflare Hyperdrive and enforce multi-tenancy with row-level security.

@@ -57,6 +57,12 @@ function requireNeonUrl(env: WorkerEnv): string {
   return url;
 }
 
+const MAX_TEXT_ROWS = 50;
+
+function formatRowsJson(rows: unknown[]): string {
+  return JSON.stringify(rows.slice(0, MAX_TEXT_ROWS));
+}
+
 function errorResult(message: string) {
   return {
     isError: true as const,
@@ -121,7 +127,7 @@ function createServer(): McpServer {
           content: [
             {
               type: "text",
-              text: `Normalized 3NF sales schema has ${schema.tables.length} tables: ${schema.tables.map((t) => `${t.table} (${t.columns.length} columns)`).join(", ")}.`,
+              text: `Normalized 3NF sales schema has ${schema.tables.length} tables: ${schema.tables.map((t) => t.table).join(", ")}.\n${formatRowsJson(schema.tables)}`,
             },
           ],
           structuredContent: schema,
@@ -165,11 +171,15 @@ function createServer(): McpServer {
         const result = await withPgClient(neonUrl, (client) =>
           runBusinessQuestion(client, orgId, question),
         );
+        const truncatedNote =
+          result.rowCount > MAX_TEXT_ROWS
+            ? ` (showing first ${MAX_TEXT_ROWS})`
+            : "";
         return {
           content: [
             {
               type: "text",
-              text: `${result.summary} Returned ${result.rowCount} row(s) for company ${orgId}.`,
+              text: `${result.summary} Returned ${result.rowCount} row(s) for company ${orgId}${truncatedNote}.\n${formatRowsJson(result.rows)}`,
             },
           ],
           structuredContent: result,
@@ -217,7 +227,10 @@ function createServer(): McpServer {
           content: [
             {
               type: "text",
-              text: result.anomaly,
+              text: `${result.anomaly}\n${JSON.stringify({
+                flatResult: result.flatResult.slice(0, MAX_TEXT_ROWS),
+                normalizedResult: result.normalizedResult.slice(0, MAX_TEXT_ROWS),
+              })}`,
             },
           ],
           structuredContent: result,

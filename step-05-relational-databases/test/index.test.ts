@@ -557,6 +557,14 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
       "orders",
       "order_items",
     ]);
+
+    const text = res.result?.content?.[0]?.text ?? "";
+    expect(text).toContain("customers");
+    expect(text).toContain("order_items");
+    expect(text).toContain("customer_id");
+    expect(text).toContain("unit_price");
+    expect(text).toContain("PRIMARY KEY");
+    expect(text).toContain("FOREIGN KEY");
   });
 
   it("answer_business_question returns company-scoped results for named questions", async () => {
@@ -565,6 +573,9 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
     });
     expect(monthly.result?.isError).not.toBe(true);
     expect(Number(monthly.result?.structuredContent?.rowCount)).toBeGreaterThan(0);
+    const monthlyText = monthly.result?.content?.[0]?.text ?? "";
+    expect(monthlyText).toContain("2025-");
+    expect(monthlyText).toContain("revenue");
 
     const priceDiff = await callTool(
       alice.accessToken,
@@ -574,6 +585,8 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
     );
     expect(priceDiff.result?.isError).not.toBe(true);
     expect(Number(priceDiff.result?.structuredContent?.rowCount)).toBeGreaterThan(0);
+    const priceDiffText = priceDiff.result?.content?.[0]?.text ?? "";
+    expect(priceDiffText).toContain("Thermal Receipt Printer");
   });
 
   it("compare_designs highlights flat-table anomalies vs 3NF", async () => {
@@ -583,6 +596,10 @@ describe.runIf(Boolean(neonTestUrl))("Neon Postgres sales tools (test branch)", 
     expect(cityComp.result?.isError).not.toBe(true);
     const flatRows = cityComp.result?.structuredContent?.flatResult as Array<unknown>;
     expect(flatRows.length).toBeGreaterThan(0);
+    const cityText = cityComp.result?.content?.[0]?.text ?? "";
+    expect(cityText).toContain("amina@crescentmart.pk");
+    expect(cityText).toContain("Islamabad");
+    expect(cityText).toContain("Lahore");
   });
 
   it("isolates sales queries by the signed-in user's orgId", async () => {
