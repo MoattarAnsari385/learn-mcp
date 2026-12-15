@@ -35,6 +35,10 @@ export default defineConfig({
     cloudflareTest({
       config: true,
       miniflare: {
+        hyperdrives: {
+          HYPERDRIVE:
+            neonTestUrl || "postgresql://unused:unused@127.0.0.1:5432/unused",
+        },
         bindings: {
           BETTER_AUTH_SECRET: "vitest-only-secret-at-least-32-characters-long",
           NEON_URL: neonTestUrl,

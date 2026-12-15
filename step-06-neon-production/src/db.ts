@@ -22,12 +22,16 @@ export interface TenantDbContext {
   orgId: string;
 }
 
+const UNUSED_LOCAL_HYPERDRIVE =
+  "postgresql://unused:unused@127.0.0.1:5432/unused";
+
 /**
  * Resolves the Postgres connection string from Hyperdrive (preferred) or NEON_URL.
  */
 export function resolveDbConnectionString(env: DbEnv): string {
-  if (env.HYPERDRIVE?.connectionString) {
-    return env.HYPERDRIVE.connectionString;
+  const hd = env.HYPERDRIVE?.connectionString;
+  if (hd && hd !== UNUSED_LOCAL_HYPERDRIVE) {
+    return hd;
   }
 
   const url = env.NEON_URL;
